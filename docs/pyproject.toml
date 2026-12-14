@@ -2,7 +2,7 @@
 name = "atuin-cli-docs"
 version = "1.0.0"
 description = "Atuin CLI documentation"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 dependencies = [
   "mkdocs-material>=9.5",
   "mkdocs-git-revision-date-localized-plugin>=1.2",
