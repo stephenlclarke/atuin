@@ -1880,10 +1880,7 @@ atuin.config = { org = "other" }"#,
         use atuin_octavo::pb::{self};
         let msg = |role: Remote, block: Block| pb::ThreadMessage {
             role: role as i32,
-            content: vec![pb::ContentBlock {
-                block: Some(block),
-                ..Default::default()
-            }],
+            content: vec![pb::ContentBlock { block: Some(block) }],
             ..Default::default()
         };
         let messages = [
@@ -1914,7 +1911,6 @@ atuin.config = { org = "other" }"#,
             Some(pb::HarnessSession {
                 session_id: id.into(),
                 harness: "pi".into(),
-                ..Default::default()
             })
         };
         let hit = |thread| pb::ThreadHit {

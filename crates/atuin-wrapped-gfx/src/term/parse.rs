@@ -656,13 +656,10 @@ mod tests {
                 scale: 2.0
             })
         );
-        let Parsed::Answer(Answer::Kitty(response)) = &events[17] else {
-            panic!("missing kitty error")
-        };
-        assert_eq!(response.placement, Some(3));
-        let error = response.reply.as_ref().unwrap_err();
-        assert_eq!(error.code, "ENOENT");
-        assert_eq!(error.message, "missing");
+        assert!(matches!(&events[17], Parsed::Answer(Answer::Kitty(response))
+        if response.placement == Some(3) && response.reply.as_ref().is_err_and(
+            |error| error.code == "ENOENT" && error.message == "missing"
+        )));
     }
 
     #[rstest]

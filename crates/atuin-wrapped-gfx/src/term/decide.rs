@@ -995,9 +995,8 @@ mod tests {
             backend,
             ..Default::default()
         };
-        let result = decide(&Answers::default(), &hints(&[]), options, size).unwrap();
-        let description = result.caps.to_string();
-        assert!(description.contains(expected), "{description}");
+        let result = decide(&Answers::default(), &hints(&[]), options, size);
+        assert!(result.is_ok_and(|d| d.caps.to_string().contains(expected)));
         let auto = decide(&Answers::default(), &hints(&[]), ProbeOptions::default(), size);
         assert!(matches!(auto, Err(Unsupported::NoAnswer { .. })));
     }
@@ -1014,8 +1013,7 @@ mod tests {
     #[case(Unsupported::TmuxNoGraphics{outer:TerminalName::Foot},"outside tmux")]
     #[case(Unsupported::Background, "foreground")]
     fn the_hint_explains_how_to_play(#[case] reason: Unsupported, #[case] expected: &str) {
-        let hint = reason.hint().unwrap();
-        assert!(hint.contains(expected), "{hint}");
+        assert!(reason.hint().is_some_and(|hint| hint.contains(expected)));
     }
 
     #[rstest]
@@ -1035,12 +1033,14 @@ mod tests {
         let describe = |a: &Answers| {
             decide(a, &hints(&[]), options, size).map(|decision| decision.caps.to_string())
         };
-        assert!(describe(&answers).unwrap().contains("placeholders"));
+        assert!(describe(&answers).is_ok_and(|text| text.contains("placeholders")));
         answers.pane.clients = Some(2);
-        let err = describe(&answers).unwrap_err();
-        assert!(err.hint().unwrap().contains("2 tmux clients"));
+        assert!(
+            describe(&answers)
+                .is_err_and(|err| err.hint().is_some_and(|hint| hint.contains("2 tmux clients")))
+        );
         answers.pane.sixel = Some(ClientSixel::Yes);
-        assert!(describe(&answers).unwrap().contains("backend: sixel"));
+        assert!(describe(&answers).is_ok_and(|text| text.contains("backend: sixel")));
         answers.outer = None;
         answers.pane.sixel = Some(ClientSixel::No);
         assert!(matches!(describe(&answers), Err(Unsupported::TmuxPassthroughOff)));
@@ -1050,13 +1050,13 @@ mod tests {
     fn diagnostics_strip_control_bytes_and_report_small_windows(mut size: WindowSize) {
         let answers = sixel_terminal(Some("iTerm2 \x1b]8;test\x07"));
         let show = |size| decide(&answers, &hints(&[]), ProbeOptions::default(), size);
-        let report = show(size).unwrap().caps.to_string();
+        let report = show(size).map(|d| d.caps.to_string()).unwrap_or_default();
         assert!(report.contains("iTerm2"));
         assert!(!report.contains(['\x1b', '\x07']));
         size.grid.cols = NonZeroU16::MIN;
-        let Err(reason) = show(size) else {
-            panic!("the terminal is too small")
-        };
-        assert!(reason.hint().unwrap().contains("80x24"));
+        assert!(
+            show(size)
+                .is_err_and(|reason| reason.hint().is_some_and(|hint| hint.contains("80x24")))
+        );
     }
 }
