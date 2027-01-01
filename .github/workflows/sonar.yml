@@ -33,7 +33,7 @@ jobs:
         run: |
           rustup component add llvm-tools-preview clippy
           sudo apt-get update
-          sudo apt-get install -y zsh fish xz-utils dbus-daemon xvfb xclip tmux libssl-dev pkg-config
+          sudo apt-get install -y zsh fish xz-utils dbus-daemon xvfb xclip tmux libssl-dev pkg-config python3-coverage python3-yaml
           # Group-writable completion paths make compinit prompt inside the PTY tests.
           zsh -fc 'autoload -U compaudit; compaudit || true' | while IFS= read -r path; do
             case "$path" in
@@ -51,12 +51,23 @@ jobs:
         with:
           key: linux-coverage
           cache-on-failure: true
+      - name: Measure documentation and wordmark tests
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/.coverage
+        run: |
+          /usr/bin/python3 -m coverage run -m unittest discover -s docs/scripts
+          /usr/bin/python3 -m coverage run --append -m unittest discover -s crates/atuin/assets/wrapped/logotype
+          /usr/bin/python3 -m coverage xml -o "$RUNNER_TEMP/python-coverage.xml"
       - name: Measure workspace tests
         env:
           ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
           ATUIN_E2E_REQUIRE_SHELLS: "1"
         run: |
+          cargo llvm-cov clean --workspace
           cargo llvm-cov nextest --locked --workspace --lib --bins --tests --no-report --retries 1
+          cargo llvm-cov nextest --locked -p atuin -p atuin-ai -p atuin-client -p atuin-common -p atuin-daemon \
+            --features atuin/desktop-capture --lib --bins --test e2e_daemon --no-report --retries 1 \
+            -E 'test(desktop_capture) | binary(e2e_daemon)'
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/atuin.lcov"
           grep -qE '^DA:[0-9]+,[1-9]' "$RUNNER_TEMP/atuin.lcov"
       - name: Verify the project uses the previous version as its baseline
@@ -74,4 +85,5 @@ jobs:
             -Dsonar.projectVersion=${{ github.sha }}
             -Dsonar.scm.revision=${{ github.sha }}
             -Dsonar.rust.lcov.reportPaths=${{ runner.temp }}/atuin.lcov
+            -Dsonar.python.coverage.reportPaths=${{ runner.temp }}/python-coverage.xml
             -Dsonar.qualitygate.wait=true
