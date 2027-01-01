@@ -1209,6 +1209,229 @@ fn candidate_dedupe_key(cand: &CandidateThread) -> String {
         .to_ascii_lowercase()
 }
 
+enum ThreadSource<'a> {
+    Local {
+        db: &'a AiSessionDatabase,
+        used_octavo_tools: bool,
+        #[cfg(feature = "octavo")]
+        privacy: Option<&'a OctavoContext>,
+    },
+    #[cfg(feature = "octavo")]
+    Hub(&'a OctavoContext, &'a atuin_octavo::hub::HubLogin),
+}
+
+impl ThreadSource<'_> {
+    async fn search(&self, query: &str) -> Vec<ScoredCandidate> {
+        match self {
+            #[cfg(feature = "octavo")]
+            Self::Hub(ctx, login) => DaemonRetriever::search_hub_once(ctx, login, query).await,
+            Self::Local {
+                db,
+                used_octavo_tools,
+                #[cfg(feature = "octavo")]
+                privacy,
+            } => {
+                let hits =
+                    DaemonRetriever::search_local_threads(db, query, false, *used_octavo_tools)
+                        .await;
+                #[cfg(feature = "octavo")]
+                if let Some(ctx) = privacy {
+                    let mut allowed = Vec::with_capacity(hits.len());
+                    for hit in hits {
+                        if DaemonRetriever::local_candidate_allowed_by_privacy(ctx, db, &hit).await
+                        {
+                            allowed.push(hit);
+                        }
+                    }
+                    return allowed;
+                }
+                hits
+            }
+        }
+    }
+}
+
+struct ThreadSearch<'a> {
+    session_id: Option<&'a str>,
+    seen_thread_ids: &'a HashSet<String>,
+    prompt: Option<&'a str>,
+    alternative: &'a str,
+    queries: Vec<String>,
+    hits: Vec<ScoredCandidate>,
+}
+
+impl ThreadSearch<'_> {
+    fn has_substantive(&self) -> bool {
+        self.hits.iter().any(|s| {
+            !candidate_is_own(&s.thread, self.session_id)
+                && !candidate_is_seen(&s.thread, self.seen_thread_ids)
+                && s.message_count >= 4
+        })
+    }
+
+    async fn collect(&mut self, source: ThreadSource<'_>, primary: &str) {
+        self.hits.extend(source.search(primary).await);
+        if self.has_substantive() {
+            return;
+        }
+        let domain = extract_domain_query(self.prompt, 2);
+        let mut secondary = Vec::new();
+        if !domain.is_empty() {
+            secondary.push(domain);
+        }
+        if !self.alternative.is_empty() {
+            secondary.push(self.alternative.to_owned());
+        }
+        for query in build_fallback_queries(primary, &secondary) {
+            if !self.queries.contains(&query) {
+                self.queries.push(query.clone());
+            }
+            self.hits.extend(source.search(&query).await);
+            if self.has_substantive() {
+                break;
+            }
+        }
+    }
+}
+
+fn merge_candidate(existing: &mut ScoredCandidate, item: ScoredCandidate) {
+    // Prefer a Hub candidate (which carries Hub UUID + working `get_thread`
+    // inspect tool + author/org metadata) over a local copy of the same
+    // session, while preserving local tail handle & matched child ID.
+    #[cfg(feature = "octavo")]
+    let item_is_richer = (existing.hub_thread_uuid.is_none() && item.hub_thread_uuid.is_some())
+        || (existing.thread.org_slug.is_none() && item.thread.org_slug.is_some());
+    #[cfg(not(feature = "octavo"))]
+    let item_is_richer = existing.thread.org_slug.is_none() && item.thread.org_slug.is_some();
+
+    if item_is_richer {
+        let prev_matched = existing.thread.matched_session_id.take();
+        let prev_parent = existing.thread.parent_session_id.take();
+        let prev_local = existing.local_handle.take();
+        existing.thread = item.thread;
+        if existing.thread.matched_session_id.is_none() {
+            existing.thread.matched_session_id = prev_matched;
+        }
+        if existing.thread.parent_session_id.is_none() {
+            existing.thread.parent_session_id = prev_parent;
+        }
+        if existing.local_handle.is_none() {
+            existing.local_handle = item.local_handle.or(prev_local);
+        }
+        #[cfg(feature = "octavo")]
+        if item.hub_thread_uuid.is_some() {
+            existing.hub_thread_uuid = item.hub_thread_uuid;
+        }
+    } else {
+        if existing.thread.matched_session_id.is_none() {
+            existing.thread.matched_session_id = item.thread.matched_session_id;
+        }
+        if existing.thread.parent_session_id.is_none() {
+            existing.thread.parent_session_id = item.thread.parent_session_id;
+        }
+        if existing.local_handle.is_none() {
+            existing.local_handle = item.local_handle;
+        }
+    }
+    existing.rank = existing.rank.min(item.rank);
+    existing.message_count = existing.message_count.max(item.message_count);
+    existing.has_title_match = existing.has_title_match || item.has_title_match;
+}
+
+fn rank_threads(
+    scored_threads: Vec<ScoredCandidate>,
+    session_id: Option<&str>,
+    seen_thread_ids: &HashSet<String>,
+) -> Vec<ScoredCandidate> {
+    // Deduplicate across local + Hub copies by canonical native session ID, exclude
+    // active session (including Hub copies and forks) and already-seen threads, and rank.
+    let mut by_key: HashMap<String, ScoredCandidate> = HashMap::new();
+    for item in scored_threads {
+        if candidate_is_own(&item.thread, session_id)
+            || candidate_is_seen(&item.thread, seen_thread_ids)
+        {
+            continue;
+        }
+        let key = candidate_dedupe_key(&item.thread);
+        match by_key.get_mut(&key) {
+            None => {
+                by_key.insert(key, item);
+            }
+            Some(existing) => {
+                merge_candidate(existing, item);
+            }
+        }
+    }
+
+    let mut ranked: Vec<ScoredCandidate> = by_key.into_values().collect();
+    ranked.sort_by(|a, b| {
+        score_candidate(b)
+            .cmp(&score_candidate(a))
+            .then_with(|| b.thread.timestamp.cmp(&a.thread.timestamp))
+    });
+    ranked.truncate(MAX_THREADS);
+
+    ranked
+}
+
+async fn fetch_tails(
+    ranked: &mut [ScoredCandidate],
+    local: Option<&AiSessionDatabase>,
+    #[cfg(feature = "octavo")] login: Option<&atuin_octavo::hub::HubLogin>,
+) {
+    // Fetch bounded recent tail messages for the top 2 threads so the judge sees the
+    // actual resolution/conclusion without loading whole transcripts into memory.
+    for item in ranked.iter_mut().take(TAIL_FETCH_COUNT) {
+        if let (Some(ai_db), Some(handle)) = (local, &item.local_handle)
+            && let Ok(tail_msgs) = ai_db.conversation_tail(handle, 20).await
+        {
+            let tail = format_local_tail(None, item.thread.tail_excerpt.as_deref(), &tail_msgs);
+            if !tail.is_empty() {
+                item.thread.tail_excerpt = Some(tail);
+            }
+        }
+        #[cfg(feature = "octavo")]
+        if let (Some(login), Some(uuid)) = (login, &item.hub_thread_uuid)
+            && let Ok(Ok((msgs, reached_end))) = tokio::time::timeout(
+                HUB_TAIL_TIMEOUT,
+                login.list_thread_messages(uuid.clone(), item.thread.org_slug.clone(), 200, 5, 20),
+            )
+            .await
+            && reached_end
+            && !msgs.is_empty()
+        {
+            let stub_thread = atuin_octavo::pb::Thread {
+                last_reply: item.thread.tail_excerpt.clone(),
+                ..Default::default()
+            };
+            let tail = format_hub_tail(&stub_thread, &msgs);
+            if !tail.is_empty() {
+                item.thread.tail_excerpt = Some(tail);
+            }
+        }
+    }
+}
+
+impl DaemonRetriever {
+    async fn history_with_fallback(
+        &self,
+        history_query: &str,
+        session_id: Option<&str>,
+        failing_target: Option<&str>,
+    ) -> Vec<CandidateHistory> {
+        let mut rows = self.search_history(history_query, session_id, failing_target).await;
+        if rows.is_empty() && !history_query.is_empty() {
+            for fallback in build_fallback_queries(history_query, &[]) {
+                rows = self.search_history(&fallback, session_id, failing_target).await;
+                if !rows.is_empty() {
+                    break;
+                }
+            }
+        }
+        rows
+    }
+}
+
 impl CandidateRetriever for DaemonRetriever {
     fn retrieve<'a>(
         &'a self,
@@ -1237,8 +1460,6 @@ impl CandidateRetriever for DaemonRetriever {
                 return RetrievalOutcome::default();
             }
 
-            let mut queries = vec![primary_query.clone()];
-            let mut scored_threads: Vec<ScoredCandidate> = Vec::new();
             let history_query = if error_query.is_empty() {
                 prompt_query.clone()
             } else {
@@ -1273,225 +1494,53 @@ impl CandidateRetriever for DaemonRetriever {
             let allow_history = true;
 
             let mut history = if allow_history {
-                let mut rows =
-                    self.search_history(&history_query, session_id, failing_target).await;
-                if rows.is_empty() && !history_query.is_empty() {
-                    for fallback in build_fallback_queries(&history_query, &[]) {
-                        rows = self.search_history(&fallback, session_id, failing_target).await;
-                        if !rows.is_empty() {
-                            break;
-                        }
-                    }
-                }
-                rows
+                self.history_with_fallback(&history_query, session_id, failing_target).await
             } else {
                 Vec::new()
             };
 
-            let has_substantive = |items: &[ScoredCandidate]| -> bool {
-                items.iter().any(|s| {
-                    !candidate_is_own(&s.thread, session_id)
-                        && !candidate_is_seen(&s.thread, seen_thread_ids)
-                        && s.message_count >= 4
-                })
+            let mut search = ThreadSearch {
+                session_id,
+                seen_thread_ids,
+                prompt: context.last_prompt.as_deref(),
+                alternative: if error_query.is_empty() {
+                    &file_query
+                } else {
+                    &prompt_query
+                },
+                queries: vec![primary_query.clone()],
+                hits: Vec::new(),
             };
-
             #[cfg(feature = "octavo")]
             if let (Some(ctx), Some(login)) = (&octavo_ctx, login) {
-                scored_threads.extend(Self::search_hub_once(ctx, login, &primary_query).await);
-                if !has_substantive(&scored_threads) {
-                    let domain_query = extract_domain_query(context.last_prompt.as_deref(), 2);
-                    let mut secondaries = Vec::new();
-                    if !domain_query.is_empty() {
-                        secondaries.push(domain_query);
-                    }
-                    let alt = if error_query.is_empty() {
-                        &file_query
-                    } else {
-                        &prompt_query
-                    };
-                    if !alt.is_empty() {
-                        secondaries.push(alt.clone());
-                    }
-                    for fallback in build_fallback_queries(&primary_query, &secondaries) {
-                        queries.push(fallback.clone());
-                        scored_threads.extend(Self::search_hub_once(ctx, login, &fallback).await);
-                        if has_substantive(&scored_threads) {
-                            break;
-                        }
-                    }
-                }
+                search.collect(ThreadSource::Hub(ctx, login), &primary_query).await;
             }
-
             // Always search local Threads DB when available (either as primary source in
             // local-only mode, or to catch very fresh local sessions not yet indexed on Hub).
             let local = self.ai_db.get();
-            if let Some(ai_db) = &local {
-                #[cfg_attr(not(feature = "octavo"), allow(unused_mut))]
-                let mut local_hits =
-                    Self::search_local_threads(ai_db, &primary_query, false, used_octavo_tools)
-                        .await;
-                #[cfg(feature = "octavo")]
-                if let Some(ref ctx) = octavo_ctx {
-                    let mut filtered = Vec::with_capacity(local_hits.len());
-                    for hit in local_hits {
-                        if Self::local_candidate_allowed_by_privacy(ctx, ai_db, &hit).await {
-                            filtered.push(hit);
-                        }
-                    }
-                    local_hits = filtered;
-                }
-                scored_threads.extend(local_hits);
-                if !has_substantive(&scored_threads) {
-                    let domain_query = extract_domain_query(context.last_prompt.as_deref(), 2);
-                    let mut secondaries = Vec::new();
-                    if !domain_query.is_empty() {
-                        secondaries.push(domain_query);
-                    }
-                    let alt = if error_query.is_empty() {
-                        &file_query
-                    } else {
-                        &prompt_query
-                    };
-                    if !alt.is_empty() {
-                        secondaries.push(alt.clone());
-                    }
-                    for fallback in build_fallback_queries(&primary_query, &secondaries) {
-                        if !queries.contains(&fallback) {
-                            queries.push(fallback.clone());
-                        }
-                        #[cfg_attr(not(feature = "octavo"), allow(unused_mut))]
-                        let mut more =
-                            Self::search_local_threads(ai_db, &fallback, false, used_octavo_tools)
-                                .await;
-                        #[cfg(feature = "octavo")]
-                        if let Some(ref ctx) = octavo_ctx {
-                            let mut filtered = Vec::with_capacity(more.len());
-                            for hit in more {
-                                if Self::local_candidate_allowed_by_privacy(ctx, ai_db, &hit).await
-                                {
-                                    filtered.push(hit);
-                                }
-                            }
-                            more = filtered;
-                        }
-                        scored_threads.extend(more);
-                        if has_substantive(&scored_threads) {
-                            break;
-                        }
-                    }
-                }
-            }
 
-            // Deduplicate across local + Hub copies by canonical native session ID, exclude
-            // active session (including Hub copies and forks) and already-seen threads, and rank.
-            let mut by_key: HashMap<String, ScoredCandidate> = HashMap::new();
-            for item in scored_threads {
-                if candidate_is_own(&item.thread, session_id)
-                    || candidate_is_seen(&item.thread, seen_thread_ids)
-                {
-                    continue;
-                }
-                let key = candidate_dedupe_key(&item.thread);
-                match by_key.get_mut(&key) {
-                    None => {
-                        by_key.insert(key, item);
-                    }
-                    Some(existing) => {
-                        // Prefer a Hub candidate (which carries Hub UUID + working `get_thread`
-                        // inspect tool + author/org metadata) over a local copy of the same
-                        // session, while preserving local tail handle & matched child ID.
-                        #[cfg(feature = "octavo")]
-                        let item_is_richer = (existing.hub_thread_uuid.is_none()
-                            && item.hub_thread_uuid.is_some())
-                            || (existing.thread.org_slug.is_none()
-                                && item.thread.org_slug.is_some());
-                        #[cfg(not(feature = "octavo"))]
-                        let item_is_richer =
-                            existing.thread.org_slug.is_none() && item.thread.org_slug.is_some();
-
-                        if item_is_richer {
-                            let prev_matched = existing.thread.matched_session_id.take();
-                            let prev_parent = existing.thread.parent_session_id.take();
-                            let prev_local = existing.local_handle.take();
-                            existing.thread = item.thread;
-                            if existing.thread.matched_session_id.is_none() {
-                                existing.thread.matched_session_id = prev_matched;
-                            }
-                            if existing.thread.parent_session_id.is_none() {
-                                existing.thread.parent_session_id = prev_parent;
-                            }
-                            if existing.local_handle.is_none() {
-                                existing.local_handle = item.local_handle.or(prev_local);
-                            }
+            if let Some(db) = &local {
+                search
+                    .collect(
+                        ThreadSource::Local {
+                            db,
+                            used_octavo_tools,
                             #[cfg(feature = "octavo")]
-                            if item.hub_thread_uuid.is_some() {
-                                existing.hub_thread_uuid = item.hub_thread_uuid;
-                            }
-                        } else {
-                            if existing.thread.matched_session_id.is_none() {
-                                existing.thread.matched_session_id = item.thread.matched_session_id;
-                            }
-                            if existing.thread.parent_session_id.is_none() {
-                                existing.thread.parent_session_id = item.thread.parent_session_id;
-                            }
-                            if existing.local_handle.is_none() {
-                                existing.local_handle = item.local_handle;
-                            }
-                        }
-                        existing.rank = existing.rank.min(item.rank);
-                        existing.message_count = existing.message_count.max(item.message_count);
-                        existing.has_title_match = existing.has_title_match || item.has_title_match;
-                    }
-                }
-            }
-
-            let mut ranked: Vec<ScoredCandidate> = by_key.into_values().collect();
-            ranked.sort_by(|a, b| {
-                score_candidate(b)
-                    .cmp(&score_candidate(a))
-                    .then_with(|| b.thread.timestamp.cmp(&a.thread.timestamp))
-            });
-            ranked.truncate(MAX_THREADS);
-
-            // Fetch bounded recent tail messages for the top 2 threads so the judge sees the
-            // actual resolution/conclusion without loading whole transcripts into memory.
-            for item in ranked.iter_mut().take(TAIL_FETCH_COUNT) {
-                if let (Some(ai_db), Some(handle)) = (&local, &item.local_handle)
-                    && let Ok(tail_msgs) = ai_db.conversation_tail(handle, 20).await
-                {
-                    let tail =
-                        format_local_tail(None, item.thread.tail_excerpt.as_deref(), &tail_msgs);
-                    if !tail.is_empty() {
-                        item.thread.tail_excerpt = Some(tail);
-                    }
-                }
-                #[cfg(feature = "octavo")]
-                if let (Some(login), Some(uuid)) = (login, &item.hub_thread_uuid)
-                    && let Ok(Ok((msgs, reached_end))) = tokio::time::timeout(
-                        HUB_TAIL_TIMEOUT,
-                        login.list_thread_messages(
-                            uuid.clone(),
-                            item.thread.org_slug.clone(),
-                            200,
-                            5,
-                            20,
-                        ),
+                            privacy: octavo_ctx.as_ref(),
+                        },
+                        &primary_query,
                     )
-                    .await
-                    && reached_end
-                    && !msgs.is_empty()
-                {
-                    let stub_thread = atuin_octavo::pb::Thread {
-                        last_reply: item.thread.tail_excerpt.clone(),
-                        ..Default::default()
-                    };
-                    let tail = format_hub_tail(&stub_thread, &msgs);
-                    if !tail.is_empty() {
-                        item.thread.tail_excerpt = Some(tail);
-                    }
-                }
+                    .await;
             }
+            let queries = search.queries;
+            let mut ranked = rank_threads(search.hits, session_id, seen_thread_ids);
+            fetch_tails(
+                &mut ranked,
+                local.as_ref(),
+                #[cfg(feature = "octavo")]
+                login,
+            )
+            .await;
 
             // Cap history to prevent unnecessary payload bloat.
             history.truncate(MAX_HISTORY);
@@ -1541,6 +1590,84 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    fn candidate(id: &str, rank: usize) -> ScoredCandidate {
+        ScoredCandidate {
+            thread: CandidateThread {
+                thread_id: id.to_owned(),
+                native_session_id: None,
+                matched_session_id: None,
+                parent_session_id: None,
+                harness: "test".into(),
+                timestamp: "2026-12-01".into(),
+                title: None,
+                author: None,
+                org_slug: None,
+                cwd: None,
+                snippet: String::new(),
+                tail_excerpt: None,
+                inspect_tool: None,
+            },
+            rank,
+            message_count: 4,
+            has_title_match: false,
+            local_handle: None,
+            #[cfg(feature = "octavo")]
+            root_local: None,
+            #[cfg(feature = "octavo")]
+            hub_thread_uuid: None,
+        }
+    }
+
+    #[rstest]
+    fn ranking_preserves_fork_ids_and_the_best_score(#[values(false, true)] local_first: bool) {
+        let mut local = candidate("LOCAL", 0);
+        local.thread.matched_session_id = Some("child".into());
+        local.thread.parent_session_id = Some("parent".into());
+        local.has_title_match = true;
+        let mut shared = candidate("remote", 5);
+        shared.thread.native_session_id = Some("local".into());
+        shared.thread.org_slug = Some("team".into());
+        shared.message_count = 12;
+        let mut hits = vec![local, shared];
+        if !local_first {
+            hits.reverse();
+        }
+        hits.push(candidate("another", 1));
+        let mut own = candidate("fork", 0);
+        own.thread.parent_session_id = Some("active".into());
+        hits.push(own);
+        let mut seen = candidate("copy", 0);
+        seen.thread.matched_session_id = Some("read".into());
+        hits.push(seen);
+        let ranked = rank_threads(hits, Some("ACTIVE"), &HashSet::from(["read".into()]));
+        assert_eq!(ranked.len(), 2);
+        let top = &ranked[0];
+        assert_eq!(top.thread.thread_id, "remote");
+        assert_eq!(top.thread.matched_session_id.as_deref(), Some("child"));
+        assert_eq!(top.thread.parent_session_id.as_deref(), Some("parent"));
+        assert_eq!((top.rank, top.message_count, top.has_title_match), (0, 12, true));
+        assert_eq!(ranked[1].thread.thread_id, "another");
+    }
+
+    #[rstest]
+    fn search_keeps_broadening_until_a_fresh_conversation_is_found() {
+        let seen = HashSet::from(["seen".into()]);
+        let mut search = ThreadSearch {
+            session_id: Some("mine"),
+            seen_thread_ids: &seen,
+            prompt: None,
+            alternative: "",
+            queries: Vec::new(),
+            hits: vec![candidate("mine", 1), candidate("seen", 2)],
+        };
+        let mut short = candidate("fresh", 3);
+        short.message_count = 3;
+        search.hits.push(short);
+        assert!(!search.has_substantive());
+        search.hits.push(candidate("long", 4));
+        assert!(search.has_substantive());
+    }
 
     #[rstest]
     fn extracts_focused_keywords_and_boosts_technical_identifiers() {

@@ -215,6 +215,60 @@ RULES:
    - Toast:     {"action":"toast","threadId":"<exact-id>","author":"<optional>","orgSlug":"<optional>","harness":"<harness>","timestamp":"<timestamp>","summary":"<1-line verbatim takeaway>","inspectTool":"atuin_threads_read|get_thread"}
    - Interrupt: {"action":"interrupt","threadId":"<exact-id>","author":"<optional>","orgSlug":"<optional>","harness":"<harness>","timestamp":"<timestamp>","summary":"<1-line verbatim takeaway>","inspectTool":"atuin_threads_read|get_thread"}"#;
 
+fn append_thread(lines: &mut Vec<String>, thread: &CandidateThread) {
+    let mut meta = vec![format!("threadId={}", thread.thread_id)];
+    if let Some(author) = &thread.author {
+        meta.push(format!("author={author}"));
+    }
+    if let Some(org_slug) = &thread.org_slug {
+        meta.push(format!("orgSlug={org_slug}"));
+    }
+    meta.push(format!("harness={}", thread.harness));
+    meta.push(format!("timestamp={}", thread.timestamp));
+    if let Some(tool) = thread.inspect_tool {
+        meta.push(format!("inspectTool={}", tool.as_str()));
+    }
+    if let Some(cwd) = &thread.cwd {
+        meta.push(format!("cwd={cwd}"));
+    }
+    lines.push(format!("\n--- {} ---", meta.join(" | ")));
+    if let Some(title) = &thread.title {
+        lines.push(format!("title: {title}"));
+    }
+    if !thread.snippet.is_empty() {
+        lines.push(format!("snippet: {}", thread.snippet));
+    }
+    if let Some(tail) = &thread.tail_excerpt
+        && !tail.is_empty()
+    {
+        lines.push(format!("recent_messages:\n{tail}"));
+    }
+}
+
+fn append_history(lines: &mut Vec<String>, entry: &CandidateHistory) {
+    let mut meta = Vec::new();
+    if let Some(ts) = &entry.timestamp {
+        meta.push(format!("at={ts}"));
+    }
+    if let Some(exit) = entry.exit_code {
+        meta.push(format!("exit={exit}"));
+    }
+    if let Some(cwd) = &entry.cwd {
+        meta.push(format!("cwd={cwd}"));
+    }
+    let suffix = if meta.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", meta.join(" | "))
+    };
+    lines.push(format!("- {}{suffix}", entry.command));
+    if let Some(out) = &entry.output_snippet
+        && !out.is_empty()
+    {
+        lines.push(format!("  output: {out}"));
+    }
+}
+
 /// Render the full single-shot judge prompt combining [`JUDGE_SYSTEM_PROMPT`], the active session
 /// snapshot, and the pre-fetched Atuin candidate threads and history.
 #[must_use]
@@ -272,33 +326,7 @@ pub fn build_judge_prompt(input: &SnapshotInput<'_>, bundle: &CandidateBundle) -
         lines.push("(none)".to_owned());
     } else {
         for thread in &bundle.threads {
-            let mut meta = vec![format!("threadId={}", thread.thread_id)];
-            if let Some(author) = &thread.author {
-                meta.push(format!("author={author}"));
-            }
-            if let Some(org_slug) = &thread.org_slug {
-                meta.push(format!("orgSlug={org_slug}"));
-            }
-            meta.push(format!("harness={}", thread.harness));
-            meta.push(format!("timestamp={}", thread.timestamp));
-            if let Some(tool) = thread.inspect_tool {
-                meta.push(format!("inspectTool={}", tool.as_str()));
-            }
-            if let Some(cwd) = &thread.cwd {
-                meta.push(format!("cwd={cwd}"));
-            }
-            lines.push(format!("\n--- {} ---", meta.join(" | ")));
-            if let Some(title) = &thread.title {
-                lines.push(format!("title: {title}"));
-            }
-            if !thread.snippet.is_empty() {
-                lines.push(format!("snippet: {}", thread.snippet));
-            }
-            if let Some(tail) = &thread.tail_excerpt
-                && !tail.is_empty()
-            {
-                lines.push(format!("recent_messages:\n{tail}"));
-            }
+            append_thread(&mut lines, thread);
         }
     }
 
@@ -306,27 +334,7 @@ pub fn build_judge_prompt(input: &SnapshotInput<'_>, bundle: &CandidateBundle) -
         lines.push(String::new());
         lines.push("=== ATUIN SHELL HISTORY CANDIDATES ===".to_owned());
         for entry in &bundle.history {
-            let mut meta = Vec::new();
-            if let Some(ts) = &entry.timestamp {
-                meta.push(format!("at={ts}"));
-            }
-            if let Some(exit) = entry.exit_code {
-                meta.push(format!("exit={exit}"));
-            }
-            if let Some(cwd) = &entry.cwd {
-                meta.push(format!("cwd={cwd}"));
-            }
-            let suffix = if meta.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", meta.join(" | "))
-            };
-            lines.push(format!("- {}{suffix}", entry.command));
-            if let Some(out) = &entry.output_snippet
-                && !out.is_empty()
-            {
-                lines.push(format!("  output: {out}"));
-            }
+            append_history(&mut lines, entry);
         }
     }
 

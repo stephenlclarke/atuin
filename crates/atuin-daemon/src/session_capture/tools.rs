@@ -155,6 +155,22 @@ pub(super) fn runs_output_unsafe(input: &Value) -> bool {
     }
 }
 
+fn redact_named_value(object: &mut Map<String, Value>, policy: &CapturePolicy) {
+    // A pair naming its own value (`{"name": "AWS_SECRET_ACCESS_KEY", "value": ...}`,
+    // as Kubernetes, Docker and GitHub list variables) is an assignment too.
+    let named = ["name", "key", "Name", "Key"]
+        .iter()
+        .find_map(|k| object.get(*k)?.as_str())
+        .map(str::to_owned);
+    if let Some(name) = named {
+        for key in ["value", "Value"] {
+            if let Some(Value::String(text)) = object.get_mut(key) {
+                redact_named(&name, text, policy);
+            }
+        }
+    }
+}
+
 /// `value` with every string redacted and, once `budget` bytes of it (as stored) are kept,
 /// clipped (but never one [`SHORT`] enough to be a name), and the items of a list past it
 /// dropped (but never its first); media blocks become a note. Its shape stays as it was, so a
@@ -168,19 +184,7 @@ fn shape(value: &mut Value, budget: &mut usize, policy: &CapturePolicy, depth: u
                 *value = note;
             }
             None => {
-                // A pair naming its own value (`{"name": "AWS_SECRET_ACCESS_KEY", "value": ...}`,
-                // as Kubernetes, Docker and GitHub list variables) is an assignment too.
-                let named = ["name", "key", "Name", "Key"]
-                    .iter()
-                    .find_map(|k| object.get(*k)?.as_str())
-                    .map(str::to_owned);
-                if let Some(name) = named {
-                    for key in ["value", "Value"] {
-                        if let Some(Value::String(text)) = object.get_mut(key) {
-                            redact_named(&name, text, policy);
-                        }
-                    }
-                }
+                redact_named_value(object, policy);
                 *budget = budget.saturating_sub(2);
                 for (key, value) in object.iter_mut() {
                     *budget = budget.saturating_sub(stored_len(key) + 2);

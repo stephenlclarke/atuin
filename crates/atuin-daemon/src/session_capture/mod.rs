@@ -282,6 +282,23 @@ impl Sink {
         }
     }
 
+    async fn ensure_warm(
+        &self,
+        contexts: &HashMap<HarnessSession, CaptureContext>,
+    ) -> Result<(), AppendError> {
+        for (session, context) in contexts {
+            // A local or synced deletion can invalidate the policy state of a live session.
+            let warm = self.unsafe_calls.lock().get(session).is_some_and(|calls| {
+                calls.last_removal == context.last_removal
+                    && calls.deleted_cwd_at == context.deleted_cwd_at
+            });
+            if !warm {
+                self.warm_unsafe_calls(session, context).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Apply [`CapturePolicy`] to the tool calls of `msgs` (see [`Verdict`]): drop what a call
     /// that history would ignore was given, and what one writing to a credential file wrote, and
     /// the output of either, or of a call whose output may hold a credential (`atuin key`,
@@ -306,16 +323,7 @@ impl Sink {
         if self.tools == ToolCapture::Names {
             return Ok(msgs);
         }
-        for (session, context) in contexts {
-            // A local or synced deletion can invalidate the policy state of a live session.
-            let warm = self.unsafe_calls.lock().get(session).is_some_and(|calls| {
-                calls.last_removal == context.last_removal
-                    && calls.deleted_cwd_at == context.deleted_cwd_at
-            });
-            if !warm {
-                self.warm_unsafe_calls(session, context).await?;
-            }
-        }
+        self.ensure_warm(contexts).await?;
         let heavy = msgs.len() > 1 || msgs.iter().any(bulky);
         let mut rows = Vec::with_capacity(msgs.len());
         {
