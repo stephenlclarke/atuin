@@ -60,9 +60,11 @@ impl FreshEnv {
             ("USER".into(), atuin_common::env::var("USER").unwrap_or_else(|_| "e2e".into())),
             ("LOGNAME".into(), atuin_common::env::var("LOGNAME").unwrap_or_else(|_| "e2e".into())),
         ];
-        for lang in ["LANG", "LC_ALL"] {
-            if let Ok(v) = atuin_common::env::var(lang) {
-                vars.push((lang.into(), v));
+        // Keep the coverage output outside the temporary home. The child writes
+        // its own profile, which would otherwise disappear when the test exits.
+        for name in ["LANG", "LC_ALL", "LLVM_PROFILE_FILE"] {
+            if let Ok(v) = atuin_common::env::var(name) {
+                vars.push((name.into(), v));
             }
         }
         vars
