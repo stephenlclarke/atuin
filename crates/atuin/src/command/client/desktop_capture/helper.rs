@@ -350,6 +350,21 @@ mod tests {
         assert!(record.await.unwrap().is_none());
     }
 
+    // On macOS the helper must be signed before these entry points can run it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[rstest]
+    #[tokio::test]
+    async fn both_commands_run_the_configured_helper() {
+        let program = atuin_common::test_utils::FakeProgram::new(HELPER_NAME, "exit 0");
+        let mut settings = Settings::utc();
+        settings.desktop_capture.helper_path = Some(program.path());
+
+        run_helper(&settings, ["doctor"]).await.unwrap();
+        assert_eq!(program.args(), ["doctor"]);
+        assert!(find_apps(&settings).await.unwrap().is_none());
+        assert_eq!(program.args(), ["apps"]);
+    }
+
     /// A shipped helper in a temporary directory, settings that point at the helper, and signing
     /// files in the same directory without a certificate.
     struct Unsigned {

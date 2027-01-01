@@ -319,6 +319,18 @@ mod tests {
 
     use super::*;
 
+    #[rstest]
+    #[tokio::test]
+    async fn a_tool_end_consumes_its_history_id_once() {
+        let tool = atuin_common::utils::uuid_v7().to_string();
+        let id = HistoryId::new(atuin_common::utils::uuid_v7());
+        let file = id_file_path(&tool);
+        tokio::fs::write(&file, format!("{id}\n")).await.unwrap();
+        assert_eq!(take_history_id(&tool).await, Some(id));
+        assert!(!tokio::fs::try_exists(&file).await.unwrap());
+        assert_eq!(take_history_id(&tool).await, None);
+    }
+
     /// opencode's prompt event asks for Interrupt only when it carries the prompt, and for
     /// desktop context otherwise. Every other event asks for everything.
     #[rstest]

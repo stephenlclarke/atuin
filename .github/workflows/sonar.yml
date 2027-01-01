@@ -57,11 +57,12 @@ jobs:
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/docs-venv
         run: uv sync --locked --no-build --python 3.12 --group coverage
-      - name: Measure documentation and wordmark tests
+      - name: Measure documentation, capture fixture and wordmark tests
         env:
           COVERAGE_FILE: ${{ runner.temp }}/.coverage
         run: |
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run -m unittest discover -s docs/scripts
+          "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append -m unittest discover -s crates/atuin-desktop-capture/tests
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append -m unittest discover -s crates/atuin/assets/wrapped/logotype
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage xml -o "$RUNNER_TEMP/python-coverage.xml"
       - name: Measure workspace tests
