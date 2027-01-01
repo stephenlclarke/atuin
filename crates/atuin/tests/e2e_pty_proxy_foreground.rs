@@ -140,6 +140,24 @@ impl Drop for Proxy {
 }
 
 #[rstest]
+fn the_proxy_returns_the_shell_status_and_removes_its_socket() {
+    let env = FreshEnv::new();
+    let mut proxy = Proxy::start(&env);
+    proxy.wait_for_output("a shell prompt inside the proxy", PROMPT);
+    proxy.send_line(r#"printf '%s' "$ATUIN_PTY_PROXY_SOCKET" > socket-path && test -S "$ATUIN_PTY_PROXY_SOCKET" && exit 37 || exit 1"#);
+    wait_until("the proxy to exit", || {
+        let Some(status) = proxy.child.try_wait().unwrap() else {
+            return false;
+        };
+        assert_eq!(status.exit_code(), 37);
+        true
+    });
+    let socket = std::fs::read_to_string(env.home().join("socket-path")).unwrap();
+    assert!(!socket.is_empty());
+    assert!(!Path::new(&socket).try_exists().unwrap());
+}
+
+#[rstest]
 fn the_proxy_follows_its_shell_between_directories() {
     let env = FreshEnv::new();
     // A working directory is never a symlink, but a temporary directory may be (/tmp on macOS).

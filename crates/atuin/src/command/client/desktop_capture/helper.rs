@@ -336,9 +336,18 @@ mod tests {
     async fn empty_apps_record_means_no_suggestions() {
         let path = PathBuf::from("/bin/sh");
         let mut command = Command::new(&path);
-        command.args(["-c", "exit 0"]);
+        command.args(["-c", "sleep 0.2"]);
         let helper = HelperCommand { path, command };
-        assert!(helper.apps_record().await.unwrap().is_none());
+        // Poll the helper first on a single worker. A blocking read would finish
+        // before the second future could ever run.
+        let record = helper.apps_record();
+        tokio::pin!(record);
+        tokio::select! {
+            biased;
+            _ = &mut record => panic!("helper blocked the runtime"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(record.await.unwrap().is_none());
     }
 
     /// A shipped helper in a temporary directory, settings that point at the helper, and signing

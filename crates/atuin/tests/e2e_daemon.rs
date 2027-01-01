@@ -129,6 +129,24 @@ async fn fresh_daemon_serves_history(mut daemon: Daemon, #[case] autostart: bool
     }
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_client_can_reconnect_after_an_abrupt_daemon_exit(mut daemon: Daemon) {
+    daemon.env.write_config("[daemon]\nenabled = true\nautostart = false\n");
+    daemon.start_foreground().await;
+    let mut original = HistoryClient::new(daemon.env.socket()).await.unwrap();
+    let mut process = daemon.foreground.take().unwrap();
+    process.child.kill().unwrap();
+    process.child.wait().unwrap();
+    assert!(tokio::time::timeout(TIMEOUT, original.status()).await.unwrap().is_err());
+
+    daemon.start_foreground().await;
+    let mut client = HistoryClient::new(daemon.env.socket()).await.unwrap();
+    let status = tokio::time::timeout(TIMEOUT, client.status()).await.unwrap().unwrap();
+    assert!(status.healthy);
+    assert_eq!(status.pid, daemon.foreground.as_ref().unwrap().child.id());
+}
+
 /// Hold the first migration open until history has served a command. A fast machine
 /// with an empty database would otherwise finish before the first status probe.
 #[cfg(feature = "ai")]
