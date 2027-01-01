@@ -62,10 +62,10 @@ fn id_file_path(tool_use_id: &str) -> PathBuf {
 }
 
 /// The history entry a command's start opened, which only its end (or cancel) reads.
-fn take_history_id(tool_use_id: &str) -> Option<HistoryId> {
+async fn take_history_id(tool_use_id: &str) -> Option<HistoryId> {
     let id_path = id_file_path(tool_use_id);
-    let history_id = std::fs::read_to_string(&id_path).ok()?;
-    let _ = std::fs::remove_file(&id_path);
+    let history_id = tokio::fs::read_to_string(&id_path).await.ok()?;
+    let _ = tokio::fs::remove_file(&id_path).await;
     HistoryId::from_str(history_id.trim()).ok()
 }
 
@@ -148,7 +148,7 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
             )
             .await?
             {
-                std::fs::write(id_file_path(&tool_use_id), history_id.to_string())?;
+                tokio::fs::write(id_file_path(&tool_use_id), history_id.to_string()).await?;
             }
         }
         Some(HookEvent::End {
@@ -164,7 +164,7 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
                     codex::session::command_exit_code(&transcript, &tool_use_id)
                 })
                 .unwrap_or(0);
-            if let Some(history_id) = take_history_id(&tool_use_id)
+            if let Some(history_id) = take_history_id(&tool_use_id).await
                 && let Err(e) =
                     history::end_history_entry(settings, history_id, exit, duration).await
             {
@@ -172,7 +172,7 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
             }
         }
         Some(HookEvent::Cancel { tool_use_id }) => {
-            if let Some(history_id) = take_history_id(&tool_use_id)
+            if let Some(history_id) = take_history_id(&tool_use_id).await
                 && let Err(e) = history::cancel_history_entry(settings, history_id).await
             {
                 tracing::error!(error = %e);

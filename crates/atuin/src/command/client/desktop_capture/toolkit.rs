@@ -92,7 +92,7 @@ where
     let state = keep_off(record.as_path())?;
     if let Err(err) = enable().await {
         if state == RecordState::Created {
-            let _ = std::fs::remove_file(&record);
+            let _ = tokio::fs::remove_file(&record).await;
         }
         return Err(err);
     }
@@ -147,7 +147,7 @@ async fn restore_with<F>(
 where
     F: Future<Output = Result<(), ToolkitError>>,
 {
-    match std::fs::metadata(record.as_ref()) {
+    match tokio::fs::metadata(record.as_ref()).await {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Restored::Nothing),
         Err(source) => {
@@ -158,7 +158,7 @@ where
         }
     }
     disable().await?;
-    std::fs::remove_file(record.as_ref()).map_err(|source| ToolkitError::Record {
+    tokio::fs::remove_file(record.as_ref()).await.map_err(|source| ToolkitError::Record {
         path: record.into(),
         source,
     })?;

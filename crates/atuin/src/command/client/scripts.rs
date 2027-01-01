@@ -267,7 +267,7 @@ impl Cmd {
                 Some(Self::open_editor(Some(&script_text))?)
             }
         } else if let Some(script_path) = new_script.script {
-            let script_content = std::fs::read_to_string(script_path)?;
+            let script_content = tokio::fs::read_to_string(script_path).await?;
             Some(script_content)
         } else if !stdin.is_terminal() {
             let mut buffer = String::new();
@@ -494,7 +494,7 @@ impl Cmd {
             // Handle script content update
             let script_content = if let Some(script_path) = edit.script {
                 // Load script from provided file
-                std::fs::read_to_string(script_path)?
+                tokio::fs::read_to_string(script_path).await?
             } else if !edit.no_edit {
                 // Open the script in editor for interactive editing if --no-edit is not specified
                 Self::open_editor(Some(&script.script))?

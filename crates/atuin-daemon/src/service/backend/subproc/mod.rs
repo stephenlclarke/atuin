@@ -119,7 +119,7 @@ impl Backend for Subproc {
         if pidfile_path.exists() {
             self.terminate().await;
 
-            if let Err(e) = std::fs::remove_file(pidfile_path)
+            if let Err(e) = tokio::fs::remove_file(pidfile_path).await
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!("failed to remove pidfile: {e}");

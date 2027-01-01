@@ -332,7 +332,7 @@ async fn follow_block(
     };
 
     // A reader that had this terminal before may have died without cleaning up.
-    let _ = std::fs::remove_file(&socket_path);
+    let _ = tokio::fs::remove_file(&socket_path).await;
     let server = SocketServer::new(&socket_path)?;
     let _socket_path = atuin_common::fs::RemoveOnDropPath(socket_path.clone());
 

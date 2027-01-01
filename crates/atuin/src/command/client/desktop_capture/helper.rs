@@ -61,7 +61,8 @@ where
     I: IntoIterator,
     I::Item: AsRef<OsStr>,
 {
-    let status = HelperCommand::new(settings, args).await?.status()?;
+    let helper = HelperCommand::new(settings, args).await?;
+    let status = tokio::task::spawn_blocking(move || helper.status()).await??;
     exit_unless_succeeded(status);
     Ok(())
 }
@@ -72,7 +73,12 @@ where
 /// Exits with the helper's status on failure, and returns `None` when the helper found nothing to
 /// suggest.
 pub async fn find_apps(settings: &Settings) -> Result<Option<AppsRecord>> {
-    let mut helper = HelperCommand::new(settings, ["apps"]).await?;
+    let helper = HelperCommand::new(settings, ["apps"]).await?;
+    helper.apps_record().await
+}
+
+// The helper writes its record to a pipe. Drain the pipe before waiting for the child.
+fn read_apps(mut helper: HelperCommand) -> Result<Option<AppsRecord>> {
     let (mut reader, writer) = io::pipe().wrap_err(fl!("desktop-capture-apps-pipe-failed"))?;
     pass_writer(&mut helper.command, &writer)?;
     let mut child = helper.spawn()?;
@@ -131,6 +137,10 @@ impl HelperCommand {
         let mut command = Command::new(&path);
         command.args(args).env(COMMAND_VARIABLE, USER_COMMAND);
         Ok(Self { path, command })
+    }
+
+    async fn apps_record(self) -> Result<Option<AppsRecord>> {
+        tokio::task::spawn_blocking(move || read_apps(self)).await?
     }
 
     /// Runs the helper and waits until it exits.
@@ -319,6 +329,17 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn empty_apps_record_means_no_suggestions() {
+        let path = PathBuf::from("/bin/sh");
+        let mut command = Command::new(&path);
+        command.args(["-c", "exit 0"]);
+        let helper = HelperCommand { path, command };
+        assert!(helper.apps_record().await.unwrap().is_none());
+    }
 
     /// A shipped helper in a temporary directory, settings that point at the helper, and signing
     /// files in the same directory without a certificate.

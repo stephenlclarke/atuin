@@ -1,5 +1,4 @@
-use std::fs::File;
-use std::io::{IsTerminal as _, Write, stderr, stdout};
+use std::io::{IsTerminal as _, stderr, stdout};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -225,8 +224,7 @@ impl Cmd {
                 interactive::history(&query, &settings, db, &history_store, theme, held).await?;
 
             if let Some(result_file) = self.result_file {
-                let mut file = File::create(result_file)?;
-                write!(file, "{item}")?;
+                tokio::fs::write(result_file, item).await?;
             } else if !stdout().is_terminal() {
                 // stdout is not a terminal - likely command substitution like VAR=$(atuin search -i)
                 // Write to stdout so it gets captured. This requires some care on Windows, as the current

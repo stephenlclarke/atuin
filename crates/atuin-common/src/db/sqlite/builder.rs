@@ -320,7 +320,9 @@ impl<'a> SqliteBuilder<'a> {
                 && !fs_path.exists()
                 && let Some(dir) = fs_path.parent()
             {
-                std::fs::create_dir_all(dir).map_err(SqliteOpenOrCreateError::FailedToCreateDir)?;
+                tokio::fs::create_dir_all(dir)
+                    .await
+                    .map_err(SqliteOpenOrCreateError::FailedToCreateDir)?;
             }
         }
 
@@ -338,7 +340,8 @@ impl<'a> SqliteBuilder<'a> {
             && fs_path.exists()
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(fs_path, std::fs::Permissions::from_mode(0o600))
+            tokio::fs::set_permissions(fs_path, std::fs::Permissions::from_mode(0o600))
+                .await
                 .map_err(SqliteOpenOrCreateError::FailedToSetPermissions)?;
         }
 
