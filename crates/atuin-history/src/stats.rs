@@ -197,18 +197,23 @@ pub fn strip_leading_env_vars(command: &str) -> &str {
     command[token_start_pos..].trim()
 }
 
+// Rust's string padding counts characters. UTF-8 byte lengths would overpad
+// a column containing non-ASCII commands.
+fn column_widths(top: &[(Vec<String>, usize)], ngram_size: usize) -> Vec<usize> {
+    let mut widths = vec![0; ngram_size];
+    for (commands, _) in top {
+        for (width, command) in widths.iter_mut().zip(commands) {
+            *width = (*width).max(command.chars().count());
+        }
+    }
+    widths
+}
+
 pub fn pretty_print(stats: Stats, ngram_size: usize, theme: &Theme) {
     let max = stats.top.iter().map(|x| x.1).max().unwrap();
     let num_pad = usize::conv(max.ilog10()) + 1;
 
-    // Find the length of the longest command name for each column
-    let column_widths = stats
-        .top
-        .iter()
-        .map(|(commands, _)| commands.iter().map(String::len).collect::<Vec<usize>>())
-        .fold(vec![0; ngram_size], |acc, item| {
-            acc.iter().zip(item.iter()).map(|(a, i)| *std::cmp::max(a, i)).collect()
-        });
+    let column_widths = column_widths(&stats.top, ngram_size);
 
     for (command, count) in stats.top {
         let gray = SetForegroundColor(match theme.as_style(Meaning::Muted).foreground_color {
@@ -344,6 +349,15 @@ mod tests {
     use super::{
         compute, interesting_command, split_at_pipe, split_common_prefix, strip_leading_env_vars,
     };
+
+    #[rstest]
+    fn command_widths_use_formatting_characters_in_each_column() {
+        let top = vec![
+            (vec!["été".to_owned(), "cat".to_owned()], 3),
+            (vec!["echo".to_owned(), "sort".to_owned()], 2),
+        ];
+        assert_eq!(super::column_widths(&top, 2), [4, 4]);
+    }
 
     #[rstest]
     fn ignored_env_vars() {
