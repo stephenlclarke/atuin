@@ -59,6 +59,21 @@ def harden(text):
         run: cargo --version
 """)
     text = text.replace("      # - install-dist: expression to run to install dist on the runner\n", "")
+    # The two upload steps each write one multiline Actions output.
+    for command in ("dist print-upload-files-from-manifest --manifest dist-manifest.json",
+                    'jq --raw-output ".upload_files[]" dist-manifest.json'):
+        block = f'''          echo "paths<<EOF" >> "$GITHUB_OUTPUT"
+          {command} >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"'''
+        if text.count(block) != 1:
+            raise ValueError(f"Check the upload step for {command}")
+        text = text.replace(block, f'''          {{
+            echo "paths<<EOF"
+            {command}
+            echo "EOF"
+          }} >> "$GITHUB_OUTPUT"''')
+    text = text.replace('> $RUNNER_TEMP/notes.txt', '> "$RUNNER_TEMP/notes.txt"')
+    text = text.replace(' $PRERELEASE_FLAG --title', ' ${PRERELEASE_FLAG:+"$PRERELEASE_FLAG"} --title')
     return "# Regenerate with python3 .github/dist-workflow.py --write\n" + text
 
 

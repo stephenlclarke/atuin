@@ -14,11 +14,11 @@ status=0
 out=$(vale --output=line --minAlertLevel=warning docs/docs) || status=$?
 if [[ -n "$out" ]]; then
   echo "$out"
-  echo "+++ :rotating_light: Vale reported $(printf '%s\n' "$out" | wc -l | tr -d ' ') warning(s) or error(s)"
+  echo "+++ :rotating_light: Vale reported $(printf '%s\n' "$out" | wc -l | tr -d ' ') warning(s) or error(s)" >&2
   exit 1
 fi
 if (( status != 0 )); then
-  echo "+++ :rotating_light: Vale exited with status $status without reporting any alerts (see its errors above)"
+  echo "+++ :rotating_light: Vale exited with status $status without reporting any alerts (see its errors above)" >&2
   exit "$status"
 fi
 echo "Vale: no warnings or errors."

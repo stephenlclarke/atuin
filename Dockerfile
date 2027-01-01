@@ -29,9 +29,10 @@ LABEL org.opencontainers.image.source="https://github.com/atuinsh/atuin" \
   org.opencontainers.image.url="https://atuin.sh" \
   org.opencontainers.image.licenses="MIT"
 
-RUN useradd -c 'atuin user' atuin && mkdir /config && chown atuin:atuin /config
-# ca-certificates for webhooks to work, curl for the healthcheck
-RUN apt update && apt install --no-install-recommends ca-certificates curl libssl3 -y && rm -rf /var/lib/apt/lists/*
+# Webhooks need CA certificates and the health check calls curl.
+RUN useradd -c 'atuin user' atuin && mkdir /config && chown atuin:atuin /config && \
+    apt-get update && apt-get install --no-install-recommends ca-certificates curl libssl3 -y && \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 USER atuin

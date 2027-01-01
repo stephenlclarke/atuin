@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Get Repo Owner
-        run: echo "REPO_OWNER=$(echo ${{ github.repository_owner }} | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+        run: echo "REPO_OWNER=$(echo ${{ github.repository_owner }} | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -48,4 +48,4 @@ jobs:
           imageName: ghcr.io/${{ env.REPO_OWNER }}/atuin-devcontainer
           imageTag: latest,${{ github.sha }}
           cacheFrom: ghcr.io/${{ env.REPO_OWNER }}/atuin-devcontainer:latest
-          push: ${{ github.event_name == 'pull_request' && 'never' || 'always' }}
+          push: ${{ (github.event_name == 'pull_request' || github.repository == 'stephenlclarke/atuin') && 'never' || 'always' }}

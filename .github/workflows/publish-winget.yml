@@ -65,7 +65,6 @@ jobs:
           # DisplayVersion equal to PackageVersion to be removed. `komac update`
           # compares it against the previous release's version, so it keeps the
           # MSI's.
-          # TODO(markovejnovic): drop once komac dedups after bumping the version.
           yq -i '.PackageVersion as $v | del(.. | select(key == "DisplayVersion" and . == $v))' \
               "$out/manifests/a/Atuinsh/Atuin/$version/Atuinsh.Atuin.installer.yaml"
           ./komac submit "$out" --yes

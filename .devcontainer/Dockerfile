@@ -8,33 +8,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       protobuf-compiler mold clang \
       sqlite3 libssl-dev pkg-config && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /run/sshd
-
-# --- rust conveniences ---
-RUN rustup component add rust-analyzer clippy rustfmt && \
+    mkdir -p /run/sshd && \
+    rustup component add rust-analyzer clippy rustfmt && \
     rustup toolchain install nightly --profile minimal --component rustfmt && \
-    cargo install cargo-nextest --locked || true
-
-# Use mold by default. This has to live in $CARGO_HOME (/usr/local/cargo in this
-# base image), NOT ~/.cargo: cargo reads $CARGO_HOME/config.toml and ignores
-# ~/.cargo/config.toml whenever CARGO_HOME points elsewhere, so the old
-# /root/.cargo/config.toml was silently dead. Here it also applies to every
-# user (root, dev, vscode) rather than just root.
-RUN printf '[target.x86_64-unknown-linux-gnu]\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n' >> "${CARGO_HOME:-/usr/local/cargo}/config.toml"
-
-# --- dev user (the default user for this image) ---
-# The base image already ships `vscode` at uid 1000, so `dev` lands on 1001.
-# Passwordless sudo is granted via sudoers.d, mirroring how the base image
-# grants it to vscode; visudo -c validates the file at build time so a typo
-# fails the build rather than locking sudo at runtime.
-RUN useradd --create-home --shell /usr/bin/zsh --groups sudo dev && \
+    cargo install cargo-nextest --locked && \
+    # Cargo reads the shared CARGO_HOME for root, dev and vscode.
+    printf '%s\n' '[target.x86_64-unknown-linux-gnu]' 'linker = "clang"' \
+        'rustflags = ["-C", "link-arg=-fuse-ld=mold"]' >> "${CARGO_HOME:-/usr/local/cargo}/config.toml" && \
+    useradd --create-home --shell /usr/bin/zsh --groups sudo dev && \
     echo 'dev ALL=(root) NOPASSWD:ALL' > /etc/sudoers.d/dev && \
     chmod 0440 /etc/sudoers.d/dev && \
-    visudo -c -f /etc/sudoers.d/dev
-
-# --- shell setup ---
-# root keeps zsh too, for `sudo -i`.
-RUN chsh -s /usr/bin/zsh root
+    visudo -c -f /etc/sudoers.d/dev && \
+    chsh -s /usr/bin/zsh root
 
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

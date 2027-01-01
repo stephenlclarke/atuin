@@ -8,6 +8,7 @@ set -euo pipefail
 for arg in "$@"; do
   case $arg in
     *atuin-server*) export CARGO_PROFILE_DIST_PANIC=unwind ;;
+    *) continue ;;
   esac
 done
 
