@@ -18,11 +18,11 @@ Create an account on the configured sync server.
 atuin account register -u <USERNAME> -e <EMAIL> -p <PASSWORD>
 ```
 
-| Flag              | Description                                                                                                     |
-| ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| `--username`/`-u` | Your desired username. Must be unique, alphanumerics and hyphens only                                           |
-| `--email`/`-e`    | Used only for important notifications, such as security issues                                                  |
-| `--password`/`-p` | Omit this and Atuin asks for it instead, keeping it out of your shell history. Pass `-` to read it from `stdin` |
+| Flag              | Description                                                                                                           |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `--username`/`-u` | Your desired username. Must be unique, alphanumerics and hyphens only                                                 |
+| `--email`/`-e`    | Used only for important notifications, such as security issues                                                        |
+| `--password`/`-p` | Omit this and Atuin asks for it twice instead, keeping it out of your shell history. Pass `-` to read it from `stdin` |
 
 Registering logs you in and generates your encryption key. Save the key — see [`atuin key`](https://docs.atuin.sh/latest/reference/sync/#key).
 
@@ -34,12 +34,14 @@ Log in on another machine.
 atuin account login -u <USERNAME>
 ```
 
-| Flag               | Description                                                  |
-| ------------------ | ------------------------------------------------------------ |
-| `--username`/`-u`  | Your username                                                |
-| `--password`/`-p`  | Omit and Atuin asks for it. Pass `-` to read it from `stdin` |
-| `--key`/`-k`       | Your encryption key. Omit and Atuin asks for it              |
-| `--totp-code`/`-t` | Your two-factor authentication code, if your account has 2FA |
+| Flag               | Description                                                                                                                                          |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--username`/`-u`  | Your username                                                                                                                                        |
+| `--password`/`-p`  | Omit and Atuin asks for it. Pass `-` to read it from `stdin`                                                                                         |
+| `--key`/`-k`       | Your encryption key. Omit and Atuin asks for it                                                                                                      |
+| `--totp-code`/`-t` | Your two-factor authentication code, if your account has 2FA                                                                                         |
+| `--token`          | An Atuin Hub API token to log in with instead of a username and password. Pass `-` to read it from `stdin`. Falls back to `ATUIN_API_TOKEN`          |
+| `--reset-store`    | Delete all of your synced data and start over with a new key. Use this only if you've completely lost your key and can't recover it from any machine |
 
 Omitting `--password` and `--key` is recommended: Atuin asks for both, so neither ends up in your shell history.
 
@@ -50,6 +52,16 @@ ATUIN_ENCRYPTION_KEY="$KEY" atuin login -u <USERNAME> --password - < password.tx
 ```
 
 `atuin register` also reads `ATUIN_PASSWORD`.
+
+If you are using Atuin Hub, you can also authenticate via an API token. Create it in your [Hub settings](https://hub.atuin.sh/settings/access-tokens), and set `ATUIN_API_TOKEN` or pipe the token in with `--token -`:
+
+```
+ATUIN_API_TOKEN="$TOKEN" ATUIN_ENCRYPTION_KEY="$KEY" atuin login
+```
+
+Danger
+
+An API token gives full access to your account and doesn't expire. Revoke it in your Hub settings when you no longer need it. `atuin logout` only removes the token from the machine.
 
 ### `atuin account logout`
 
@@ -68,7 +80,7 @@ atuin account change-password
 | Flag                      | Description                                                  |
 | ------------------------- | ------------------------------------------------------------ |
 | `--current-password`/`-c` | Omit and Atuin asks for it                                   |
-| `--new-password`/`-n`     | Omit and Atuin asks for it                                   |
+| `--new-password`/`-n`     | Omit and Atuin asks for it twice                             |
 | `--totp-code`/`-t`        | Your two-factor authentication code, if your account has 2FA |
 
 This changes your account password only. Your encryption key is unaffected, and other machines stay logged in.
@@ -89,13 +101,3 @@ Deletes your account and all synchronized history from the server.
 Warning
 
 This doesn't prompt for confirmation, and it can't be undone. Your local history isn't affected — only the server copy.
-
-### `atuin account link`
-
-Link your CLI sync account to your [Atuin Hub](https://hub.atuin.sh/) account.
-
-```
-atuin account link
-```
-
-Opens a browser to authenticate with Hub, then associates the two accounts. If you're already signed in to Hub, the accounts are linked immediately.

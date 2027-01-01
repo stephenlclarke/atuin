@@ -433,7 +433,7 @@ Default: `true`
 store_failed = true
 ```
 
-Configures whether to store commands that failed (those with non-zero exit status) or not.
+Configures whether to store commands that failed (those with a non-zero exit status) or not. Setting this to `false` drops any command that exits non-zero, including commands killed by a signal (negative exit codes), and applies whether or not the daemon is enabled.
 
 ### `secrets_filter`
 
@@ -445,21 +445,22 @@ secrets_filter = true
 
 Matches each command against a set of built-in regular expressions, and refuses to save it if any of them match. The patterns currently cover:
 
-| Service            | Matches                                                                                                                                                                                                                                                          |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AWS                | Access key IDs, commands setting `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN`, and Amazon Bedrock API keys                                                                                                                                                     |
-| Azure              | Commands setting `AZURE_*_KEY`, and Entra ID client secrets                                                                                                                                                                                                      |
-| Google Cloud       | Commands setting `GOOGLE_SERVICE_ACCOUNT_KEY`, and API keys                                                                                                                                                                                                      |
-| GitHub             | Personal access tokens (old and new), OAuth access tokens (app and user), app installation tokens, and refresh tokens                                                                                                                                            |
-| GitLab             | Personal, deploy, runner, CI/CD job, feed, SCIM, agent and OAuth tokens                                                                                                                                                                                          |
-| AI providers       | Anthropic, OpenAI, OpenRouter, Groq, xAI, Perplexity, Pinecone, LangSmith and Hugging Face keys                                                                                                                                                                  |
-| Slack              | Bot, user, app and config tokens, and webhook URLs                                                                                                                                                                                                               |
-| Stripe             | Live, test and restricted keys                                                                                                                                                                                                                                   |
-| Package registries | npm, PyPI, RubyGems, Clojars, Docker Hub and Artifactory tokens                                                                                                                                                                                                  |
-| HashiCorp          | Commands setting `NOMAD_TOKEN`, `CONSUL_HTTP_TOKEN` or `VAULT_TOKEN`, passing `-token` to `nomad` or `consul`, or sending an `X-Nomad-Token`, `X-Consul-Token` or `X-Vault-Token` header, each with the token itself rather than a reference like `$NOMAD_TOKEN` |
-| Infrastructure     | DigitalOcean, Terraform Cloud, HashiCorp Vault, Fly.io, Heroku, Cloudflare origin CA, Databricks, PlanetScale, Supabase, Tailscale, Dynatrace, Grafana, Sentry, Doppler and OpenShift tokens                                                                     |
-| Other services     | Netlify, Pulumi, Atlassian, Linear, Notion, Postman, Shopify, SendGrid, Brevo, Square, EasyPost, Duffel, Frame.io, ReadMe, Prefect, Infracost and Telegram tokens, Discord and Microsoft Teams webhooks, 1Password service account tokens and age secret keys    |
-| Atuin              | `atuin login`, which takes your password and encryption key as arguments                                                                                                                                                                                         |
+| Service            | Matches                                                                                                                                                                                                                                                                                                          |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AWS                | Access key IDs, commands setting `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN`, and Amazon Bedrock API keys                                                                                                                                                                                                     |
+| Azure              | Commands setting `AZURE_*_KEY`, and Entra ID client secrets                                                                                                                                                                                                                                                      |
+| Google Cloud       | Commands setting `GOOGLE_SERVICE_ACCOUNT_KEY`, API keys and OAuth client secrets                                                                                                                                                                                                                                 |
+| GitHub             | Personal access tokens (old and new), OAuth access tokens (app and user), app installation tokens, and refresh tokens                                                                                                                                                                                            |
+| GitLab             | Personal, deploy, runner, CI/CD job, feed, SCIM, agent and OAuth tokens                                                                                                                                                                                                                                          |
+| AI providers       | Anthropic, OpenAI, OpenRouter, Groq, xAI, Perplexity, Pinecone, LangSmith, Hugging Face and Fireworks AI keys, and other keys with the `sk-` prefix                                                                                                                                                              |
+| Slack              | Bot, user, app and config tokens, and webhook URLs                                                                                                                                                                                                                                                               |
+| Stripe             | Live, test and restricted keys                                                                                                                                                                                                                                                                                   |
+| Package registries | npm, PyPI, RubyGems, Clojars, Docker Hub and Artifactory tokens                                                                                                                                                                                                                                                  |
+| HashiCorp          | Commands setting `NOMAD_TOKEN`, `CONSUL_HTTP_TOKEN` or `VAULT_TOKEN`, passing `-token` to `nomad` or `consul`, or sending an `X-Nomad-Token`, `X-Consul-Token` or `X-Vault-Token` header, each with the token itself rather than a reference like `$NOMAD_TOKEN`                                                 |
+| Kubernetes         | `kubectl` commands that create, patch, replace or edit a secret                                                                                                                                                                                                                                                  |
+| Infrastructure     | DigitalOcean, Terraform Cloud, HashiCorp Vault, Fly.io, Heroku, Cloudflare origin CA, Databricks, PlanetScale, Supabase, Tailscale, Tigris, Dynatrace, Grafana, Sentry, Doppler and OpenShift tokens                                                                                                             |
+| Other services     | Netlify, Pulumi, Atlassian, Linear, Notion, Postman, Shopify, SendGrid, Brevo, Square, EasyPost, Duffel, Frame.io, ReadMe, Prefect, Infracost, PostHog, Resend, Firecrawl and Telegram tokens, Discord and Microsoft Teams webhooks, 1Password service account tokens, age secret keys and Phoenix signed tokens |
+| Atuin              | `atuin login`, which takes your password and encryption key as arguments, and Atuin API tokens                                                                                                                                                                                                                   |
 
 Many of these come from the rules of [gitleaks](https://github.com/gitleaks/gitleaks). For the exact expressions, see [`secrets.rs`](https://github.com/atuinsh/atuin/blob/main/crates/atuin-common/src/secrets.rs).
 
@@ -867,6 +868,19 @@ By using `auto` a preview is shown, if the command is longer than the width of t
 
 ```
 strategy = "auto"
+```
+
+## MCP
+
+### `feedback`
+
+Default: `true`
+
+When you're signed in and sync automatically with Atuin's hosted service, `atuin mcp` lets agents [send feedback to the Atuin team](https://docs.atuin.sh/latest/ai/mcp/#atuin_submit_feedback). Set `feedback = false` to disable the tool and the prompts in tool results. Feedback is always off if you self-host or have automatic sync turned off.
+
+```
+[mcp]
+feedback = false
 ```
 
 ## tmux

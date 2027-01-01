@@ -1,6 +1,6 @@
 # Atuin Server
 
-While we offer a hosted, encrypted and secure server at [Atuin Hub](https://hub.atuin.sh/), you may still wish to host your own Atuin server.
+You can run your own sync server instead of using Atuin Cloud.
 
 ## Requirements
 
@@ -104,7 +104,7 @@ MySQL is currently considered a tier-two database meaning that, although we supp
 
 ### Keeping the password in a file
 
-Instead of writing the password into `db_uri`, you can keep it in a file, such as a [Docker](https://docs.atuin.sh/latest/self-hosting/docker/#keeping-the-password-in-a-secret) or [Kubernetes](https://docs.atuin.sh/latest/self-hosting/kubernetes/#keeping-the-password-in-a-secret) secret, and point `db_password_file` at it:
+Instead of writing the password into `db_uri`, you can keep it in a file, such as a [Docker](https://docs.atuin.sh/latest/self-hosting/docker/index.md) or [Kubernetes](https://docs.atuin.sh/latest/self-hosting/kubernetes/index.md) secret, and point `db_password_file` at it:
 
 ```
 db_uri="postgres://user@hostname/database"
