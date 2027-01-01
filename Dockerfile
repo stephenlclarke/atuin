@@ -13,7 +13,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 
 # Ensure working C compile setup (not installed by default in arm64 images)
-RUN apt update && apt install build-essential libssl-dev pkg-config -y
+RUN apt update && apt install --no-install-recommends build-essential libssl-dev pkg-config -y
 
 COPY --from=planner /app/recipe.json recipe.json
 # The recipe references the [patch.crates-io] axoasset path dependency, but
@@ -22,7 +22,7 @@ COPY vendor vendor
 RUN cargo chef cook --release --recipe-path recipe.json --bin atuin-server
 
 COPY . .
-RUN cargo build --release --bin atuin-server
+RUN cargo build --locked --release --bin atuin-server
 
 FROM debian:bookworm-20261218-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/atuinsh/atuin" \

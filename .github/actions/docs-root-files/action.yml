@@ -31,7 +31,7 @@ runs:
         # Absent in checkouts of release tags cut before the stub generator
         # existed; those runs just sync the plain root files.
         if [ -f docs/scripts/gen_legacy_stubs.py ]; then
-          uv run --project docs python docs/scripts/gen_legacy_stubs.py \
+          python docs/scripts/gen_legacy_stubs.py \
             docs/mkdocs.yml gh-pages-wt
         fi
         git -C gh-pages-wt add --all

@@ -19,17 +19,17 @@ runs:
         VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        VERSION=$(uv run python scripts/parse_version.py --require stable "$VERSION")
+        VERSION=$(python scripts/parse_version.py --require stable "$VERSION")
 
         MINOR="${VERSION%.*}"
         echo "Deploying release docs: version=$MINOR alias=latest (from $VERSION)"
-        uv run mike deploy --push --update-aliases "$MINOR" latest
-        uv run mike set-default --push latest
+        mike deploy --push --update-aliases "$MINOR" latest
+        mike set-default --push latest
 
         # Prune every prerelease preview whose base version is <= this
         # release (the corresponding release, or a later one, has landed).
-        STALE=$(uv run mike list --json | uv run python scripts/filter_dead_vers.py "$VERSION")
+        STALE=$(mike list --json | python scripts/filter_dead_vers.py "$VERSION")
         if [ -n "$STALE" ]; then
           echo "Pruning superseded prerelease docs:" $STALE
-          uv run mike delete --push $STALE
+          mike delete --push $STALE
         fi

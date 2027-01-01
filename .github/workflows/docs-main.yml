@@ -15,8 +15,7 @@ on:
     paths:
       - "docs/**"
 
-permissions:
-  contents: write
+permissions: {}
 
 # Shared with every docs deploy trigger so writes to the gh-pages branch are
 # serialized across workflows (must match the group name in the other callers).
@@ -27,6 +26,8 @@ concurrency:
 jobs:
   main:
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       MKDOCS_GIT_COMMITTERS_ENABLED: true
@@ -45,13 +46,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          latest=$(uv run mike list --json | jq -er '.[] | select(.aliases | index("latest")) | .version')
+          latest=$(mike list --json | jq -er '.[] | select(.aliases | index("latest")) | .version')
           if [[ ! $latest =~ ^[0-9]+\.[0-9]+$ || $latest != "$STABLE" ]]; then
             echo "::error::Expected the current stable minor ($latest). Check the release and try again."
             exit 1
           fi
           # Keep the existing alias, default and prerelease previews intact.
-          uv run mike deploy --push "$latest" latest
+          mike deploy --push "$latest" latest
       - uses: $/.github/actions/docs-deploy-main
         if: github.event_name == 'push'
       - uses: $/.github/actions/docs-root-files

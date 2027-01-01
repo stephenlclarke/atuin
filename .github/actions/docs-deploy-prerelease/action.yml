@@ -19,13 +19,13 @@ runs:
         VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        VERSION=$(uv run python scripts/parse_version.py --require prerelease "$VERSION")
+        VERSION=$(python scripts/parse_version.py --require prerelease "$VERSION")
 
         echo "Deploying prerelease docs: $VERSION"
-        uv run mike deploy --push --title "$VERSION (pre-release)" "$VERSION"
+        mike deploy --push --title "$VERSION (pre-release)" "$VERSION"
 
-        STALE=$(uv run mike list --json | uv run python scripts/filter_dead_vers.py "$VERSION")
+        STALE=$(mike list --json | python scripts/filter_dead_vers.py "$VERSION")
         if [ -n "$STALE" ]; then
           echo "Pruning superseded prerelease docs:" $STALE
-          uv run mike delete --push $STALE
+          mike delete --push $STALE
         fi

@@ -7,4 +7,4 @@ runs:
     - name: Deploy main (unreleased) docs
       shell: bash
       working-directory: docs
-      run: uv run mike deploy --push --title "main (unreleased)" main
+      run: mike deploy --push --title "main (unreleased)" main

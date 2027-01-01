@@ -148,7 +148,7 @@ for tool in ${CARGO_TOOLS:-}; do
         tar -xzf /tmp/node.tgz -C "$HOME"
         export PATH="$node_dir/bin:$PATH"
       fi
-      npm install --global --no-fund --no-audit "pnpm@${PNPM_VERSION}"
+      npm install --global --ignore-scripts --no-fund --no-audit "pnpm@${PNPM_VERSION}"
       ;;
     *)
       echo "Unknown CARGO_TOOLS entry: $tool"
