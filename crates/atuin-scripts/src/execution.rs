@@ -106,6 +106,23 @@ pub async fn execute_script_interactive(
     execute_script_with_umask(script, shebang, Umask::original()).await
 }
 
+async fn forward_stdin(
+    mut stdin: tokio::process::ChildStdin,
+    mut stdin_rx: mpsc::Receiver<String>,
+) {
+    while let Some(input) = stdin_rx.recv().await {
+        if let Err(e) = stdin.write_all(input.as_bytes()).await {
+            userio::log::error!("scripts-stdin-write-failed", error = e.to_string());
+            break;
+        }
+        if let Err(e) = stdin.flush().await {
+            userio::log::error!("scripts-stdin-flush-failed", error = e.to_string());
+            break;
+        }
+    }
+    // when the channel closes (sender dropped), we let stdin close naturally
+}
+
 async fn execute_script_with_umask(
     script: String,
     shebang: String,
@@ -184,7 +201,7 @@ async fn execute_script_with_umask(
     };
 
     // Get handles to stdin, stdout, stderr
-    let mut stdin =
+    let stdin =
         child.stdin.take().ok_or_else(|| "Failed to open child process stdin".to_string())?;
     let stdout =
         child.stdout.take().ok_or_else(|| "Failed to open child process stdout".to_string())?;
@@ -192,24 +209,12 @@ async fn execute_script_with_umask(
         child.stderr.take().ok_or_else(|| "Failed to open child process stderr".to_string())?;
 
     // Create channels for the interactive session
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(32);
+    let (stdin_tx, stdin_rx) = mpsc::channel::<String>(32);
     let (exit_code_tx, exit_code_rx) = mpsc::channel::<i32>(1);
 
     // handle user stdin
     debug!("spawning stdin handler");
-    tokio::spawn(async move {
-        while let Some(input) = stdin_rx.recv().await {
-            if let Err(e) = stdin.write_all(input.as_bytes()).await {
-                userio::log::error!("scripts-stdin-write-failed", error = e.to_string());
-                break;
-            }
-            if let Err(e) = stdin.flush().await {
-                userio::log::error!("scripts-stdin-flush-failed", error = e.to_string());
-                break;
-            }
-        }
-        // when the channel closes (sender dropped), we let stdin close naturally
-    });
+    tokio::spawn(forward_stdin(stdin, stdin_rx));
 
     // handle stdout
     debug!("spawning stdout handler");

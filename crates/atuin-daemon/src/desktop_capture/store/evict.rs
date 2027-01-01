@@ -306,6 +306,16 @@ fn commit_damage_batch(mut writer: Writer<'_>) -> Result<u64, StoreError> {
     Ok(freed)
 }
 
+fn damage_writer<'a, 'w>(
+    keyspaces: &'a Keyspaces,
+    writer: &'w mut Option<Writer<'a>>,
+) -> Result<&'w mut Writer<'a>, StoreError> {
+    Ok(match writer {
+        Some(w) => w,
+        None => writer.insert(keyspaces.write()?),
+    })
+}
+
 /// Removes malformed record keys and records that don't decode, starting after `cursor`.
 ///
 /// A conflict with a concurrent deletion stops the scan, and the next scan resumes after the last
@@ -329,10 +339,7 @@ fn remove_damaged_records(
     for entry in reader.record_entries_from_bound(start) {
         let last_seen = match entry? {
             RecordEntry::Malformed { key, value_len } => {
-                let active = match &mut writer {
-                    Some(w) => w,
-                    None => writer.insert(keyspaces.write()?),
-                };
+                let active = damage_writer(keyspaces, &mut writer)?;
                 if active.has_raw_record(&key)? {
                     warn!(?key, "evicting a malformed desktop capture record key");
                     active.remove_raw_record_key(key.clone(), value_len);
@@ -346,10 +353,7 @@ fn remove_damaged_records(
                     if !err.is_damage() {
                         return Err(err);
                     }
-                    let active = match &mut writer {
-                        Some(w) => w,
-                        None => writer.insert(keyspaces.write()?),
-                    };
+                    let active = damage_writer(keyspaces, &mut writer)?;
                     // The reader's snapshot can still hold a record that a deletion has removed
                     // since.
                     if active.has_record(raw.id)? {

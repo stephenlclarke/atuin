@@ -314,6 +314,28 @@ fn mark_truncated(completeness: &mut Completeness) {
     }
 }
 
+fn level_budget(
+    frontier: &mut Vec<Queued>,
+    remaining: usize,
+    deadline: Instant,
+    completeness: &mut Completeness,
+) -> Option<ListingBudget> {
+    if remaining == 0 {
+        mark_truncated(completeness);
+        return None;
+    }
+    if Instant::now() >= deadline {
+        *completeness = Completeness::OutOfTime;
+        return None;
+    }
+    if frontier.len() > remaining {
+        frontier.truncate(remaining);
+        mark_truncated(completeness);
+    }
+    let budget = ListingBudget::new(remaining - frontier.len());
+    Some(budget)
+}
+
 /// Walks levels breadth-first from `root` via `fetcher` until the frontier empties,
 /// `max_nodes` is reached, or `deadline` expires.
 async fn walk_levels<F: LevelFetcher>(
@@ -330,19 +352,10 @@ async fn walk_levels<F: LevelFetcher>(
     let mut frontier = vec![root];
     while !frontier.is_empty() {
         let remaining = max_nodes.saturating_sub(arena.len() + totals.listed);
-        if remaining == 0 {
-            mark_truncated(&mut completeness);
+        let Some(budget) = level_budget(&mut frontier, remaining, deadline, &mut completeness)
+        else {
             break;
-        }
-        if Instant::now() >= deadline {
-            completeness = Completeness::OutOfTime;
-            break;
-        }
-        if frontier.len() > remaining {
-            frontier.truncate(remaining);
-            mark_truncated(&mut completeness);
-        }
-        let budget = ListingBudget::new(remaining - frontier.len());
+        };
         let level = std::mem::take(&mut frontier);
         let LevelOutcome {
             placed,

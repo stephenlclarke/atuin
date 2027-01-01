@@ -300,6 +300,46 @@ enum WordOpen {
     Paren,
 }
 
+fn expansion_end(
+    text: &[u8],
+    at: usize,
+    reading: &mut Reading,
+    open: &mut Vec<WordOpen>,
+    quote: &mut Option<SimpleQuote>,
+) -> Option<usize> {
+    let in_double_quote = open.last() == Some(&WordOpen::DoubleQuote);
+    let in_quoted_param = open.last() == Some(&WordOpen::QuotedParam);
+    // In an arithmetic expansion, `<<` is a shift and doesn't start a here-document.
+    if text[at + 1..].starts_with(b"((") {
+        return Some(arithmetic_end(text, at + 1, reading));
+    }
+    if text.get(at + 1) == Some(&b'(') {
+        return Some(substitution_end(text, at + 2, reading));
+    }
+    if text.get(at + 1) == Some(&b'{') {
+        open.push(if in_double_quote || in_quoted_param {
+            WordOpen::QuotedParam
+        } else {
+            WordOpen::Param
+        });
+        return Some(at + 2);
+    }
+    if !in_double_quote && !in_quoted_param && text.get(at + 1) == Some(&b'\'') {
+        *quote = Some(SimpleQuote::AnsiC);
+        return Some(at + 2);
+    }
+    None
+}
+
+fn quoted_step(byte: u8, simple: SimpleQuote, quote: &mut Option<SimpleQuote>) -> usize {
+    if byte == simple.end() {
+        *quote = None;
+    } else if byte == b'\\' && simple != SimpleQuote::Single {
+        return 2;
+    }
+    1
+}
+
 /// The offset after the word that starts at `start` in `text`.
 ///
 /// Quotes, `$(…)`, `${…}`, and an array after `=` can span lines, and stay in the word, and so do
@@ -311,40 +351,16 @@ fn word_end(text: &[u8], start: usize, reading: &mut Reading) -> usize {
     let mut open: Vec<WordOpen> = Vec::new();
     while let Some(&byte) = text.get(at) {
         if let Some(simple) = quote {
-            if byte == simple.end() {
-                quote = None;
-            } else if byte == b'\\' && simple != SimpleQuote::Single {
-                at += 1;
-            }
-            at += 1;
+            at += quoted_step(byte, simple, &mut quote);
             continue;
         }
         let in_double_quote = open.last() == Some(&WordOpen::DoubleQuote);
         let in_quoted_param = open.last() == Some(&WordOpen::QuotedParam);
-        if byte == b'$' {
-            // In an arithmetic expansion, `<<` is a shift and doesn't start a here-document.
-            if text[at + 1..].starts_with(b"((") {
-                at = arithmetic_end(text, at + 1, reading);
-                continue;
-            }
-            if text.get(at + 1) == Some(&b'(') {
-                at = substitution_end(text, at + 2, reading);
-                continue;
-            }
-            if text.get(at + 1) == Some(&b'{') {
-                open.push(if in_double_quote || in_quoted_param {
-                    WordOpen::QuotedParam
-                } else {
-                    WordOpen::Param
-                });
-                at += 2;
-                continue;
-            }
-            if !in_double_quote && !in_quoted_param && text.get(at + 1) == Some(&b'\'') {
-                quote = Some(SimpleQuote::AnsiC);
-                at += 2;
-                continue;
-            }
+        if byte == b'$'
+            && let Some(end) = expansion_end(text, at, reading, &mut open, &mut quote)
+        {
+            at = end;
+            continue;
         }
         if byte == b'\\' {
             at += 2;

@@ -345,6 +345,32 @@ impl Pipes {
     }
 }
 
+async fn connect(script: Script, pipes: &mut Pipes, reads: &mut BackgroundReads, mode: Mode) {
+    if matches!(script, Script::SlowConnect) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    pipes.send_status(HelperStatus::Connected).await;
+    if mode == Mode::Running {
+        if matches!(script, Script::Garbled) {
+            // 0xc1 is a byte that MessagePack never uses.
+            pipes.output.write_all(&[0, 0, 0, 1, 0xc1]).await.expect("garbage");
+        }
+        pipes.send_records(script.on_configure(reads)).await;
+    }
+    if matches!(script, Script::Deaf) {
+        std::future::pending::<()>().await;
+    }
+    if matches!(script, Script::LocksScreen) {
+        for status in [HelperStatus::ScreenLocked, HelperStatus::ScreenUnlocked] {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            pipes.send_status(status).await;
+        }
+    }
+    if matches!(script, Script::StaysScreenLocked | Script::UnlocksWhilePaused) {
+        pipes.send_status(HelperStatus::ScreenLocked).await;
+    }
+}
+
 async fn fake_helper(script: Script, mut pipes: Pipes) -> ExitStatus {
     if matches!(script, Script::SlowNoDesktop) {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -382,29 +408,7 @@ async fn fake_helper(script: Script, mut pipes: Pipes) -> ExitStatus {
         match frame {
             DaemonFrame::Configure { mode, .. } if !connected => {
                 connected = true;
-                if matches!(script, Script::SlowConnect) {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                pipes.send_status(HelperStatus::Connected).await;
-                if mode == Mode::Running {
-                    if matches!(script, Script::Garbled) {
-                        // 0xc1 is a byte that MessagePack never uses.
-                        pipes.output.write_all(&[0, 0, 0, 1, 0xc1]).await.expect("garbage");
-                    }
-                    pipes.send_records(script.on_configure(&mut reads)).await;
-                }
-                if matches!(script, Script::Deaf) {
-                    std::future::pending::<()>().await;
-                }
-                if matches!(script, Script::LocksScreen) {
-                    for status in [HelperStatus::ScreenLocked, HelperStatus::ScreenUnlocked] {
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        pipes.send_status(status).await;
-                    }
-                }
-                if matches!(script, Script::StaysScreenLocked | Script::UnlocksWhilePaused) {
-                    pipes.send_status(HelperStatus::ScreenLocked).await;
-                }
+                connect(script, &mut pipes, &mut reads, mode).await;
             }
             DaemonFrame::Configure { .. } => {}
             DaemonFrame::Pause => {

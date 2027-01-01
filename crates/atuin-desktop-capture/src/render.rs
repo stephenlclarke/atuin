@@ -478,38 +478,42 @@ impl Writer {
         }
     }
 
+    fn text_without_icons(&mut self, text: &str, at_line_start: bool) {
+        let mut chars = text.chars().filter(|&c| !is_icon(c)).peekable();
+        if at_line_start {
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        }
+        if chars.peek().is_none() {
+            return;
+        }
+        self.flush_break();
+        if self.done {
+            return;
+        }
+        let written = self.out.len();
+        if self.until == Until::FirstBreak {
+            for c in chars {
+                self.out.push(c);
+                if c == '\n' {
+                    self.done = true;
+                    break;
+                }
+            }
+        } else {
+            self.out.extend(chars);
+        }
+        if !self.out[written..].trim().is_empty() {
+            self.last = LastWritten::Text;
+        }
+    }
+
     fn text(&mut self, text: &str) {
         if self.done {
             return;
         }
         let at_line_start = self.at_line_start();
         if !text.is_ascii() && text.contains(is_icon) {
-            let mut chars = text.chars().filter(|&c| !is_icon(c)).peekable();
-            if at_line_start {
-                while chars.next_if(|c| c.is_whitespace()).is_some() {}
-            }
-            if chars.peek().is_none() {
-                return;
-            }
-            self.flush_break();
-            if self.done {
-                return;
-            }
-            let written = self.out.len();
-            if self.until == Until::FirstBreak {
-                for c in chars {
-                    self.out.push(c);
-                    if c == '\n' {
-                        self.done = true;
-                        break;
-                    }
-                }
-            } else {
-                self.out.extend(chars);
-            }
-            if !self.out[written..].trim().is_empty() {
-                self.last = LastWritten::Text;
-            }
+            self.text_without_icons(text, at_line_start);
         } else {
             let text = if at_line_start {
                 text.trim_start()

@@ -505,6 +505,31 @@ impl<'a> View<'a> {
         })
     }
 
+    fn include_damaged(
+        &self,
+        damaged: BTreeSet<Uuid>,
+        segments: &mut BTreeMap<SegmentKey, ScannedSegment>,
+        filter: &SegmentFilter,
+        selection: &mut FilterSelection,
+    ) -> Result<BTreeSet<SegmentKey>, StoreError> {
+        let mut segments_with_damage = BTreeSet::new();
+        let listing = self.reader.segments_listing(&damaged)?;
+        for &seg in listing.values() {
+            segments_with_damage.insert(seg);
+            segments.entry(seg).or_insert(ScannedSegment::NeedsLookup);
+        }
+        for id in damaged {
+            if !listing.contains_key(&id) {
+                if filter.selects_every_app_and_kind() {
+                    selection.orphans.push(id);
+                } else {
+                    selection.undecided.push(id);
+                }
+            }
+        }
+        Ok(segments_with_damage)
+    }
+
     /// The shared selection pass used by both [`Self::tally`] and [`Self::selected_by`].
     fn select_for_filter(&self, filter: &SegmentFilter) -> Result<FilterSelection, StoreError> {
         if filter.matches_nothing() {
@@ -515,23 +540,11 @@ impl<'a> View<'a> {
             damaged,
         } = self.scan_range(filter)?;
         let mut selection = FilterSelection::default();
-        let mut segments_with_damage = BTreeSet::new();
-        if !damaged.is_empty() {
-            let listing = self.reader.segments_listing(&damaged)?;
-            for &seg in listing.values() {
-                segments_with_damage.insert(seg);
-                segments.entry(seg).or_insert(ScannedSegment::NeedsLookup);
-            }
-            for id in damaged {
-                if !listing.contains_key(&id) {
-                    if filter.selects_every_app_and_kind() {
-                        selection.orphans.push(id);
-                    } else {
-                        selection.undecided.push(id);
-                    }
-                }
-            }
-        }
+        let segments_with_damage = if damaged.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.include_damaged(damaged, &mut segments, filter, &mut selection)?
+        };
         for (key, state) in segments {
             match state {
                 ScannedSegment::Rejected => {}
