@@ -121,8 +121,8 @@ use typed_builder::TypedBuilder;
 use super::quote_ident;
 
 pub trait TableSchema: for<'r> FromRow<'r, SqliteRow> + Clone + Send + Unpin + 'static {
-    const TABLE: &'static str;
-    const COLUMNS: &'static [&'static str];
+    const TABLE: &str;
+    const COLUMNS: &[&str];
 
     /// A `SELECT` of [`COLUMNS`](Self::COLUMNS) from [`TABLE`](Self::TABLE), followed by `clause`.
     #[must_use]
@@ -176,7 +176,7 @@ pub trait Tailable: TableSchema {
     type Cursor: Cursor;
 
     /// The name of the cursor column.
-    const CURSOR_COLUMN: &'static str = "rowid";
+    const CURSOR_COLUMN: &str = "rowid";
 
     /// This row's value of [`CURSOR_COLUMN`](Self::CURSOR_COLUMN).
     fn cursor(&self) -> Self::Cursor;

@@ -106,7 +106,7 @@ impl NuHistDb {
 #[async_trait]
 impl Importer for NuHistDb {
     // Not sure how this is used
-    const NAME: &'static str = "nu_histdb";
+    const NAME: &str = "nu_histdb";
 
     /// Creates a new NuHistDb and populates the history based on the pre-populated data
     /// structure.

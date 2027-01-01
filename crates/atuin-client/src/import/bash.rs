@@ -25,7 +25,7 @@ fn default_histpath() -> Result<PathBuf> {
 
 #[async_trait]
 impl Importer for Bash {
-    const NAME: &'static str = "bash";
+    const NAME: &str = "bash";
 
     async fn new() -> Result<Self> {
         let bytes = read_to_end(get_histfile_path(default_histpath)?)?;

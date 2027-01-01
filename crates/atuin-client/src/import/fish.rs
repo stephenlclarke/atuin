@@ -74,7 +74,7 @@ fn unescape(s: &str) -> String {
 
 #[async_trait]
 impl Importer for Fish {
-    const NAME: &'static str = "fish";
+    const NAME: &str = "fish";
 
     async fn new() -> Result<Self> {
         let bytes = read_to_end(default_histpath()?)?;

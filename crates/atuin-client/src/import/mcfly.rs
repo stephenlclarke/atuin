@@ -124,7 +124,7 @@ impl Mcfly {
 
 #[async_trait]
 impl Importer for Mcfly {
-    const NAME: &'static str = "mcfly";
+    const NAME: &str = "mcfly";
 
     async fn new() -> Result<Self> {
         Self::open(&Self::histpath()?).await

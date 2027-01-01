@@ -186,21 +186,21 @@ struct AddNotification<'a> {
 
 /// The keys of a dictionary of variants that a [`Picked`] keeps.
 trait Keys<const N: usize> {
-    const KEYS: [&'static str; N];
+    const KEYS: [&str; N];
 }
 
 /// The `desktop-entry` hint of `Notify`.
 struct DesktopEntry;
 
 impl Keys<1> for DesktopEntry {
-    const KEYS: [&'static str; 1] = ["desktop-entry"];
+    const KEYS: [&str; 1] = ["desktop-entry"];
 }
 
 /// The `title` and `body` fields of `AddNotification`.
 struct TitleAndBody;
 
 impl Keys<2> for TitleAndBody {
-    const KEYS: [&'static str; 2] = ["title", "body"];
+    const KEYS: [&str; 2] = ["title", "body"];
 }
 
 /// The values of the keys `K` of a dictionary of variants, in the order of the keys.

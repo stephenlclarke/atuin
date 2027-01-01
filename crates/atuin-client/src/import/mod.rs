@@ -23,7 +23,7 @@ pub mod zsh_histdb;
 
 #[async_trait]
 pub trait Importer: Sized {
-    const NAME: &'static str;
+    const NAME: &str;
     async fn new() -> Result<Self>;
     async fn entries(&mut self) -> Result<usize>;
     async fn load(self, loader: &mut impl Loader) -> Result<()>;

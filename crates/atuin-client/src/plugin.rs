@@ -88,7 +88,7 @@ struct UpdateOnWindowsContext {
 
 #[cfg(windows)]
 impl UpdateOnWindowsContext {
-    const OLD_FILE_NAME: &'static str = "atuin.old";
+    const OLD_FILE_NAME: &str = "atuin.old";
 
     pub fn new() -> Self {
         // Windows doesn't let you overwrite a running exe, but it lets you rename it,

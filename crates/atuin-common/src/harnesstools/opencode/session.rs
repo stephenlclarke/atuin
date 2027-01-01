@@ -2064,8 +2064,8 @@ impl EventRow {
 }
 
 impl TableSchema for EventRow {
-    const TABLE: &'static str = "event";
-    const COLUMNS: &'static [&'static str] = &["rowid", "id", "aggregate_id", "seq", "type"];
+    const TABLE: &str = "event";
+    const COLUMNS: &[&str] = &["rowid", "id", "aggregate_id", "seq", "type"];
 }
 
 impl Tailable for EventRow {

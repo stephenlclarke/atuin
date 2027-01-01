@@ -91,7 +91,7 @@ impl Entry {
 
 #[async_trait]
 impl Importer for Zsh {
-    const NAME: &'static str = "zsh";
+    const NAME: &str = "zsh";
 
     async fn new() -> Result<Self> {
         let bytes = read_to_end(get_histfile_path(default_histpath)?)?;

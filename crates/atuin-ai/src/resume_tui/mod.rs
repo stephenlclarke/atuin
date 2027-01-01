@@ -76,7 +76,7 @@ static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// clock). Only the first time each step is reached, so a slow start can be told apart from a
 /// slow step later on.
 pub fn startup(step: &'static str) {
-    static SEEN: parking_lot::Mutex<Vec<&'static str>> = parking_lot::const_mutex(Vec::new());
+    static SEEN: parking_lot::Mutex<Vec<&str>> = parking_lot::const_mutex(Vec::new());
     let started = *STARTED.get_or_init(Instant::now);
     let first = {
         let mut seen = SEEN.lock();

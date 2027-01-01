@@ -11,7 +11,7 @@ pub struct Schema;
 const VALUE_FIELDS: u32 = 5;
 
 impl super::Schema for Schema {
-    const NAME: &'static str = "output_capture_v2";
+    const NAME: &str = "output_capture_v2";
 
     type Key = HistoryId;
     type KeySerialized = [u8; 16];

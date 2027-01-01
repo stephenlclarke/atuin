@@ -120,7 +120,7 @@ impl ZshHistDb {
 #[async_trait]
 impl Importer for ZshHistDb {
     // Not sure how this is used
-    const NAME: &'static str = "zsh_histdb";
+    const NAME: &str = "zsh_histdb";
 
     /// Creates a new ZshHistDb and populates the history based on the pre-populated data
     /// structure.

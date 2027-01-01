@@ -87,7 +87,7 @@ pub struct XonshSqlite {
 
 #[async_trait]
 impl Importer for XonshSqlite {
-    const NAME: &'static str = "xonsh_sqlite";
+    const NAME: &str = "xonsh_sqlite";
 
     async fn new() -> Result<Self> {
         // wrap xonsh-specific path resolver in general one so that it respects $HISTPATH

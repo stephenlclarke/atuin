@@ -83,7 +83,7 @@ fn default_histpath() -> Result<PathBuf> {
 
 #[async_trait]
 impl Importer for Resh {
-    const NAME: &'static str = "resh";
+    const NAME: &str = "resh";
 
     async fn new() -> Result<Self> {
         let bytes = read_to_end(get_histfile_path(default_histpath)?)?;

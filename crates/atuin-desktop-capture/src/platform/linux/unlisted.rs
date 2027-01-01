@@ -46,7 +46,7 @@ impl Unlisted {
 }
 
 impl Type for Unlisted {
-    const SIGNATURE: &'static Signature = <Vec<CacheItem<'static>> as Type>::SIGNATURE;
+    const SIGNATURE: &Signature = <Vec<CacheItem<'static>> as Type>::SIGNATURE;
 }
 
 impl<'de> Deserialize<'de> for Unlisted {

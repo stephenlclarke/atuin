@@ -38,7 +38,7 @@ fn get_histpath() -> Result<PathBuf> {
 
 #[async_trait]
 impl Importer for Nu {
-    const NAME: &'static str = "nu";
+    const NAME: &str = "nu";
 
     async fn new() -> Result<Self> {
         let bytes = read_to_end(get_histpath()?)?;

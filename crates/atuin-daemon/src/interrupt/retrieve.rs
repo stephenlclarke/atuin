@@ -47,7 +47,7 @@ const HUB_SEARCH_TIMEOUT: Duration = Duration::from_secs(4);
 const HUB_TAIL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Stopwords filtered from search queries (matches the proven prototype list).
-static STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+static STOPWORDS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     [
         "about",
         "acknowledge",

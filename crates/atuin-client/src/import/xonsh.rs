@@ -104,7 +104,7 @@ fn load_session(path: &Path) -> Result<Option<HistoryData>> {
 
 #[async_trait]
 impl Importer for Xonsh {
-    const NAME: &'static str = "xonsh";
+    const NAME: &str = "xonsh";
 
     async fn new() -> Result<Self> {
         // wrap xonsh-specific path resolver in general one so that it respects $HISTPATH

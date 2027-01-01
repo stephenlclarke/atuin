@@ -62,7 +62,7 @@ fn get_history_path() -> Result<PathBuf> {
 
 #[async_trait]
 impl Importer for PowerShell {
-    const NAME: &'static str = "PowerShell";
+    const NAME: &str = "PowerShell";
 
     async fn new() -> Result<Self> {
         let bytes = read_to_end(get_history_path()?)?;

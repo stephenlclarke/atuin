@@ -41,7 +41,7 @@ fn default_histpath() -> Result<PathBuf> {
 
 #[async_trait]
 impl Importer for Replxx {
-    const NAME: &'static str = "replxx";
+    const NAME: &str = "replxx";
 
     async fn new() -> Result<Self> {
         let bytes = read_to_end(get_histfile_path(default_histpath)?)?;

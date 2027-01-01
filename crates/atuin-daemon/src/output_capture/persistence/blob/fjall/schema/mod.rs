@@ -44,7 +44,7 @@ pub trait Schema {
 
     /// The name of the keyspace. Ensure no other keyspaces share this name as bad things can
     /// happen.
-    const NAME: &'static str;
+    const NAME: &str;
 
     /// Try to serialize the key into a serialized form.
     fn serialize_key(key: Self::Key) -> Result<Self::KeySerialized, Self::KeySerializationError>;

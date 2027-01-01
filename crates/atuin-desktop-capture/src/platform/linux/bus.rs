@@ -141,7 +141,7 @@ impl StateSet {
 }
 
 impl Type for StateSet {
-    const SIGNATURE: &'static Signature = <&[u32] as Type>::SIGNATURE;
+    const SIGNATURE: &Signature = <&[u32] as Type>::SIGNATURE;
 }
 
 impl<'de> Deserialize<'de> for StateSet {
@@ -348,7 +348,7 @@ struct ObjectRef<'a> {
 struct AttrMap<'a>(&'a [(&'a str, &'a str)]);
 
 impl Type for AttrMap<'_> {
-    const SIGNATURE: &'static Signature = <HashMap<&str, &str> as Type>::SIGNATURE;
+    const SIGNATURE: &Signature = <HashMap<&str, &str> as Type>::SIGNATURE;
 }
 
 impl Serialize for AttrMap<'_> {

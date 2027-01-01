@@ -305,12 +305,12 @@ mod tests {
         name: String,
     }
     impl TableSchema for Item {
-        const TABLE: &'static str = "items";
-        const COLUMNS: &'static [&'static str] = &["id", "name"];
+        const TABLE: &str = "items";
+        const COLUMNS: &[&str] = &["id", "name"];
     }
     impl Tailable for Item {
         type Cursor = i64;
-        const CURSOR_COLUMN: &'static str = "id";
+        const CURSOR_COLUMN: &str = "id";
         fn cursor(&self) -> i64 {
             self.id
         }
@@ -329,12 +329,12 @@ mod tests {
         order: i64,
     }
     impl TableSchema for Reserved {
-        const TABLE: &'static str = "transaction";
-        const COLUMNS: &'static [&'static str] = &["id", "order"];
+        const TABLE: &str = "transaction";
+        const COLUMNS: &[&str] = &["id", "order"];
     }
     impl Tailable for Reserved {
         type Cursor = i64;
-        const CURSOR_COLUMN: &'static str = "order";
+        const CURSOR_COLUMN: &str = "order";
         fn cursor(&self) -> i64 {
             self.order
         }
@@ -348,8 +348,8 @@ mod tests {
         id: String,
     }
     impl TableSchema for Event {
-        const TABLE: &'static str = "events";
-        const COLUMNS: &'static [&'static str] = &["rowid", "id"];
+        const TABLE: &str = "events";
+        const COLUMNS: &[&str] = &["rowid", "id"];
     }
     impl Tailable for Event {
         type Cursor = i64;

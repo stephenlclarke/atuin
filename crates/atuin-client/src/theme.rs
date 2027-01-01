@@ -306,7 +306,7 @@ static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(|| {
     )
 });
 
-static BUILTIN_THEMES: LazyLock<HashMap<&'static str, Theme>> = LazyLock::new(|| {
+static BUILTIN_THEMES: LazyLock<HashMap<&str, Theme>> = LazyLock::new(|| {
     HashMap::from([
         ("default", HashMap::new()),
         (

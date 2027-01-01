@@ -160,21 +160,21 @@ pub enum DbPasswordError {
 ///
 /// Please read the module docs.
 pub trait Dialect {
-    const GET_SESSION: &'static str;
-    const GET_SESSION_USER: &'static str;
-    const ADD_SESSION: &'static str;
-    const GET_USER: &'static str;
-    const GET_USER_SESSION: &'static str;
-    const ADD_USER: &'static str;
-    const UPDATE_USER_PASSWORD: &'static str;
-    const DELETE_SESSIONS_BY_USER: &'static str;
-    const DELETE_HISTORY_BY_USER: &'static str;
-    const DELETE_STORE_BY_USER: &'static str;
-    const DELETE_USER_BY_ID: &'static str;
+    const GET_SESSION: &str;
+    const GET_SESSION_USER: &str;
+    const ADD_SESSION: &str;
+    const GET_USER: &str;
+    const GET_USER_SESSION: &str;
+    const ADD_USER: &str;
+    const UPDATE_USER_PASSWORD: &str;
+    const DELETE_SESSIONS_BY_USER: &str;
+    const DELETE_HISTORY_BY_USER: &str;
+    const DELETE_STORE_BY_USER: &str;
+    const DELETE_USER_BY_ID: &str;
     /// The clause that makes an `INSERT` skip the rows that are already stored.
-    const SKIP_DUPLICATES: &'static str;
-    const NEXT_RECORDS: &'static str;
-    const STATUS: &'static str;
+    const SKIP_DUPLICATES: &str;
+    const NEXT_RECORDS: &str;
+    const STATUS: &str;
 }
 
 /// The `SELECT * FROM table WHERE column = $1` dialect. See [`Dialect`] and
@@ -182,27 +182,25 @@ pub trait Dialect {
 pub struct OrdinalBindingDialect;
 
 impl Dialect for OrdinalBindingDialect {
-    const GET_SESSION: &'static str = "SELECT id, user_id, token FROM sessions WHERE token = $1";
-    const GET_SESSION_USER: &'static str = "SELECT users.id, users.username, users.email, \
-                                            users.password FROM users
+    const GET_SESSION: &str = "SELECT id, user_id, token FROM sessions WHERE token = $1";
+    const GET_SESSION_USER: &str = "SELECT users.id, users.username, users.email, users.password \
+                                    FROM users
         INNER JOIN sessions ON users.id = sessions.user_id AND sessions.token = $1";
-    const ADD_SESSION: &'static str = "INSERT INTO sessions (user_id, token) VALUES ($1, $2)";
-    const GET_USER: &'static str =
-        "SELECT id, username, email, password FROM users WHERE username = $1";
-    const GET_USER_SESSION: &'static str =
-        "SELECT id, user_id, token FROM sessions WHERE user_id = $1";
-    const ADD_USER: &'static str =
+    const ADD_SESSION: &str = "INSERT INTO sessions (user_id, token) VALUES ($1, $2)";
+    const GET_USER: &str = "SELECT id, username, email, password FROM users WHERE username = $1";
+    const GET_USER_SESSION: &str = "SELECT id, user_id, token FROM sessions WHERE user_id = $1";
+    const ADD_USER: &str =
         "INSERT INTO users (username, email, password) VALUES ($1, $2, $3) RETURNING id";
-    const UPDATE_USER_PASSWORD: &'static str = "UPDATE users SET password = $1 WHERE id = $2";
-    const DELETE_SESSIONS_BY_USER: &'static str = "DELETE FROM sessions WHERE user_id = $1";
-    const DELETE_HISTORY_BY_USER: &'static str = "DELETE FROM history WHERE user_id = $1";
-    const DELETE_STORE_BY_USER: &'static str = "DELETE FROM store WHERE user_id = $1";
-    const DELETE_USER_BY_ID: &'static str = "DELETE FROM users WHERE id = $1";
-    const SKIP_DUPLICATES: &'static str = "ON CONFLICT DO NOTHING";
-    const NEXT_RECORDS: &'static str = "SELECT client_id, host, idx, timestamp, version, tag, \
-                                        data, cek FROM store
+    const UPDATE_USER_PASSWORD: &str = "UPDATE users SET password = $1 WHERE id = $2";
+    const DELETE_SESSIONS_BY_USER: &str = "DELETE FROM sessions WHERE user_id = $1";
+    const DELETE_HISTORY_BY_USER: &str = "DELETE FROM history WHERE user_id = $1";
+    const DELETE_STORE_BY_USER: &str = "DELETE FROM store WHERE user_id = $1";
+    const DELETE_USER_BY_ID: &str = "DELETE FROM users WHERE id = $1";
+    const SKIP_DUPLICATES: &str = "ON CONFLICT DO NOTHING";
+    const NEXT_RECORDS: &str = "SELECT client_id, host, idx, timestamp, version, tag, data, cek \
+                                FROM store
         WHERE user_id = $1 AND tag = $2 AND host = $3 AND idx >= $4 ORDER BY idx ASC LIMIT $5";
-    const STATUS: &'static str =
+    const STATUS: &str =
         "SELECT host, tag, MAX(idx) AS idx FROM store WHERE user_id = $1 GROUP BY host, tag";
 }
 
@@ -211,26 +209,24 @@ impl Dialect for OrdinalBindingDialect {
 pub struct PositionalBindingDialect;
 
 impl Dialect for PositionalBindingDialect {
-    const GET_SESSION: &'static str = "SELECT id, user_id, token FROM sessions WHERE token = ?";
-    const GET_SESSION_USER: &'static str = "SELECT users.id, users.username, users.email, \
-                                            users.password FROM users
+    const GET_SESSION: &str = "SELECT id, user_id, token FROM sessions WHERE token = ?";
+    const GET_SESSION_USER: &str = "SELECT users.id, users.username, users.email, users.password \
+                                    FROM users
         INNER JOIN sessions ON users.id = sessions.user_id AND sessions.token = ?";
-    const ADD_SESSION: &'static str = "INSERT INTO sessions (user_id, token) VALUES (?, ?)";
-    const GET_USER: &'static str =
-        "SELECT id, username, email, password FROM users WHERE username = ?";
-    const GET_USER_SESSION: &'static str =
-        "SELECT id, user_id, token FROM sessions WHERE user_id = ?";
-    const ADD_USER: &'static str = "INSERT INTO users (username, email, password) VALUES (?, ?, ?)";
-    const UPDATE_USER_PASSWORD: &'static str = "UPDATE users SET password = ? WHERE id = ?";
-    const DELETE_SESSIONS_BY_USER: &'static str = "DELETE FROM sessions WHERE user_id = ?";
-    const DELETE_HISTORY_BY_USER: &'static str = "DELETE FROM history WHERE user_id = ?";
-    const DELETE_STORE_BY_USER: &'static str = "DELETE FROM store WHERE user_id = ?";
-    const DELETE_USER_BY_ID: &'static str = "DELETE FROM users WHERE id = ?";
-    const SKIP_DUPLICATES: &'static str = "ON DUPLICATE KEY UPDATE id = id";
-    const NEXT_RECORDS: &'static str = "SELECT client_id, host, idx, timestamp, version, tag, \
-                                        data, cek FROM store
+    const ADD_SESSION: &str = "INSERT INTO sessions (user_id, token) VALUES (?, ?)";
+    const GET_USER: &str = "SELECT id, username, email, password FROM users WHERE username = ?";
+    const GET_USER_SESSION: &str = "SELECT id, user_id, token FROM sessions WHERE user_id = ?";
+    const ADD_USER: &str = "INSERT INTO users (username, email, password) VALUES (?, ?, ?)";
+    const UPDATE_USER_PASSWORD: &str = "UPDATE users SET password = ? WHERE id = ?";
+    const DELETE_SESSIONS_BY_USER: &str = "DELETE FROM sessions WHERE user_id = ?";
+    const DELETE_HISTORY_BY_USER: &str = "DELETE FROM history WHERE user_id = ?";
+    const DELETE_STORE_BY_USER: &str = "DELETE FROM store WHERE user_id = ?";
+    const DELETE_USER_BY_ID: &str = "DELETE FROM users WHERE id = ?";
+    const SKIP_DUPLICATES: &str = "ON DUPLICATE KEY UPDATE id = id";
+    const NEXT_RECORDS: &str = "SELECT client_id, host, idx, timestamp, version, tag, data, cek \
+                                FROM store
         WHERE user_id = ? AND tag = ? AND host = ? AND idx >= ? ORDER BY idx ASC LIMIT ?";
-    const STATUS: &'static str =
+    const STATUS: &str =
         "SELECT host, tag, MAX(idx) AS idx FROM store WHERE user_id = ? GROUP BY host, tag";
 }
 
