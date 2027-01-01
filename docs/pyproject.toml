@@ -23,5 +23,6 @@ override-dependencies = [
 [dependency-groups]
 coverage = [
     "coverage>=7.6,<8",
+    "fonttools>=4.69.1",
 ]
 dev = []
