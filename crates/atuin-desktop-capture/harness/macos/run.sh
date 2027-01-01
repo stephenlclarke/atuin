@@ -26,9 +26,9 @@
 # helper that the daemon runs. HELPER must hold the grant itself, because the daemon runs it as
 # it is. By default, HELPER is the signed copy that `atuin setup` made in
 # ~/.atuin/desktop-capture, which holds the grant, and otherwise the atuin-desktop-capture next
-# to ATUIN. axdrive must be on PATH for `spaces` and `private`. The test pages go to
-# /tmp/desktop-capture-pages. The daemon's Atuin home, settings, data, and logs, and what the
-# daemon stored, go to /tmp/desktop-capture-<scenario>.
+# to ATUIN. axdrive must be on PATH for `spaces` and `private`. Each run prints its
+# private directory under /tmp. It holds the pages, the daemon's Atuin home, settings,
+# data, logs and capture records. Remove it after inspecting the results.
 #
 # The scenarios quit Safari and TwoWin. `private` also sets Brave's language for the run, and
 # puts the old language back when the run ends.
@@ -50,13 +50,12 @@ fi
 PY=/usr/bin/python3
 # shellcheck disable=SC2034 # capture.sh reads T
 T=$HARNESS/tools
-W=/tmp/desktop-capture-$SCENARIO
-PAGES=/tmp/desktop-capture-pages
-NOTE=/tmp/desktop-capture-note.txt
-rm -rf "$W" "$PAGES"
-mkdir -p "$W" "$PAGES"
-$PY "$HARNESS/pages/make.py" "$PAGES"
-cp "$HARNESS"/pages/*.html "$PAGES/"
+W=$(mktemp -d /tmp/dch.XXXXXX) || exit 1
+echo "Capture results in $W" >&2
+PAGES=$W/pages
+NOTE=$W/desktop-capture-note.txt
+$PY "$HARNESS/pages/make.py" "$PAGES" || exit 1
+cp "$HARNESS"/pages/*.html "$PAGES/" || exit 1
 printf 'A note in TextEdit\n' > "$NOTE"
 # The daemon's own Atuin home keeps the daemon away from the account's signing certificate, which
 # the daemon would otherwise use to sign a copy of HELPER, and from the account's logs.

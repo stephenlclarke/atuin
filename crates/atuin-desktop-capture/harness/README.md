@@ -33,12 +33,12 @@ A run touches these paths outside `target/`:
   which the scenario runs Obsidian.
 
 | Kind | Display server | Focus from scripts | Notifications |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `x11` | Xvfb with xfwm4 | xdotool | dunst |
 | `kwin` | KWin, headless, Wayland only | KWin scripting | dunst |
 | `kwin-xwayland` | KWin with Xwayland | KWin scripting | dunst |
 | `mutter` | mutter, headless | none | none |
-| `gnome` | GNOME Shell, headless | the test extension in `gnome/` | GNOME Shell |
+| `gnome` | GNOME Shell, headless | test extension in `gnome/` | GNOME Shell |
 | `sway` | sway, headless | swaymsg | dunst |
 
 Scenarios, in `scenarios/`:
@@ -222,15 +222,15 @@ bash macos/run.sh <scenario>   # lists the scenarios without arguments
 `run.sh` runs capture through a private daemon, with the same `capture_start`,
 `capture_stop`, and `records` as the Linux scenarios. `ATUIN` names the `atuin`
 binary, and is the `atuin` on `PATH` by default. `HELPER` names the helper that
-the daemon runs. The daemon has an Atuin home of its own in
-`/tmp/desktop-capture-<scenario>`, which doesn't hold a signing certificate, so
+the daemon runs. Each run prints the path to a new private directory
+under `/tmp`. The daemon has its own Atuin home there without a certificate, so
 the daemon runs `HELPER` as it is, and `HELPER` itself must hold the grant.
 After `atuin setup` granted the permission, the signed copy of the helper in
 `~/.atuin/desktop-capture/` holds the grant, so `HELPER` names that copy by
 default. The copy's file name is in `~/.atuin/desktop-capture/signing.name`.
 Without a signed copy, `HELPER` is the `atuin-desktop-capture` next to `ATUIN`.
-The daemon's logs go to `/tmp/desktop-capture-<scenario>` too. `run.sh` builds
-the test pages in `/tmp/desktop-capture-pages`. `records <app>` prints only the
+The directory holds the daemon logs, capture records and the `pages` directory.
+Remove it after inspecting the results. `records <app>` prints only the
 segments of the applications whose names match, because a run reads every
 window on the desktop. Stop any other capture in the account first, such as the
 account's own daemon with `atuin desktop-capture stop`, so that it does not

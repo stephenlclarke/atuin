@@ -14,6 +14,11 @@ HARNESS=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HARNESS/../../.." && pwd)
 (( $# >= 2 )) || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 KIND=$1
+# The session kind becomes a directory name that is cleared before each run.
+case $KIND in
+x11 | kwin | kwin-xwayland | mutter | gnome | sway) ;;
+*) echo "unknown session kind: $KIND" >&2; exit 2 ;;
+esac
 SCENARIO=$2
 shift 2
 case $SCENARIO in
@@ -27,8 +32,10 @@ ATUIN=${ATUIN:-$REPO/target/release/atuin}
     exit 2
 }
 W=${HARNESS_WORK:-$REPO/target/harness-run}/$KIND
-rm -rf "$W"
-mkdir -p "$W/home" "$W/pages" "$W/atuin-home"
+rm -rf -- "$W" || exit 1
+mkdir -p -- "${W%/*}" || exit 1
+mkdir -m 700 -- "$W" || exit 1
+mkdir -p "$W/home" "$W/pages" "$W/atuin-home" || exit 1
 # A socket's path holds at most 107 bytes, so the sockets of sway, VS Code, and the daemon go into
 # a runtime directory with a short path, regardless of the path of the work directory.
 RUNTIME=$(mktemp -d /tmp/dch.XXXXXX)
