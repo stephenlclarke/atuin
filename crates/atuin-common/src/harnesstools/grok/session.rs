@@ -573,9 +573,11 @@ pub(crate) fn read_update_times_beside(transcript_path: &Path) -> UpdateTimes {
         let update = &entry["params"]["update"];
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "user_message_chunk" => {
-                if let Some(idx) = update["_meta"]["promptIndex"].as_u64() {
+                // Older events can omit the index. Their replies still have a turn
+                // position, but must never inherit the preceding prompt's index.
+                current_prompt = update["_meta"]["promptIndex"].as_u64();
+                if let Some(idx) = current_prompt {
                     times.prompts_by_index.entry(idx).or_insert(ts);
-                    current_prompt = Some(idx);
                 }
                 times.prompts_in_order.push(ts);
                 let turn_idx = times.prompts_in_order.len() - 1;
@@ -604,14 +606,13 @@ pub(crate) fn read_update_times_beside(transcript_path: &Path) -> UpdateTimes {
                 }
             }
             "compaction_checkpoint" => times.compactions.push(ts),
-            "turn_completed" if update["usage"].is_object() => {
-                if let Some(idx) = current_prompt {
-                    times.usage.insert(idx, usage_of(&update["usage"]));
-
-                    times.replies.insert(idx, ts);
-                }
-            }
             "agent_message_chunk" | "turn_completed" => {
+                if update["sessionUpdate"] == "turn_completed"
+                    && let Some(idx) = current_prompt
+                    && update["usage"].is_object()
+                {
+                    times.usage.insert(idx, usage_of(&update["usage"]));
+                }
                 record_reply(&mut times, current_prompt, current_turn, ts);
             }
             _ => {}
@@ -2085,6 +2086,35 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn unindexed_prompts_keep_their_own_reply_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = [
+            serde_json::json!({"timestamp":1,"params":{"update":{"sessionUpdate":"user_message_chunk","_meta":{"promptIndex":7}}}}),
+            serde_json::json!({"timestamp":2,"params":{"update":{"sessionUpdate":"agent_message_chunk"}}}),
+            serde_json::json!({"timestamp":3,"params":{"update":{"sessionUpdate":"user_message_chunk"}}}),
+            serde_json::json!({"timestamp":4,"params":{"update":{"sessionUpdate":"agent_message_chunk"}}}),
+            serde_json::json!({"timestamp":5,"params":{"update":{"sessionUpdate":"turn_completed","usage":{}}}}),
+        ];
+        std::fs::write(dir.path().join(UPDATES_FILE), events.map(|e| e.to_string()).join("\n"))
+            .unwrap();
+        let times = read_update_times_beside(&dir.path().join("chat_history.jsonl"));
+        let first = Timestamp::from_second(2).unwrap();
+        assert_eq!(times.replies[&7], first);
+        assert!(times.usage.is_empty());
+        assert_eq!(times.turn_replies, [first, Timestamp::from_second(5).unwrap()]);
+    }
+
+    #[rstest]
+    fn replies_without_a_prompt_keep_the_latest_timestamp() {
+        let mut times = UpdateTimes::default();
+        for second in [1, 2] {
+            record_reply(&mut times, None, None, Timestamp::from_second(second).unwrap());
+        }
+        assert_eq!(times.turn_replies, [Timestamp::from_second(2).unwrap()]);
+        assert!(times.replies.is_empty());
+    }
 
     fn pool() -> BlockingPool {
         BlockingPool::new(NonZeroUsize::MIN)
