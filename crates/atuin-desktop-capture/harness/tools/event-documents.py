@@ -4,15 +4,21 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 APP = sys.argv[1]
 count = collections.Counter()
+def window_and_document(node):
+    document = None
+    while True:
+        parent = node.get_parent()
+        if parent is None or parent.get_role() == Atspi.Role.APPLICATION:
+            return node, document
+        if document is None and node.get_role() == Atspi.Role.DOCUMENT_WEB:
+            document = node
+        node = parent
+
+
 def on(e):
     try:
         if (e.source.get_application().get_name() or "") != APP: return
-        o = e.source; doc = None
-        while True:
-            p = o.get_parent()
-            if p is None or p.get_role() == Atspi.Role.APPLICATION: break
-            if doc is None and o.get_role() == Atspi.Role.DOCUMENT_WEB: doc = o
-            o = p
+        o, doc = window_and_document(e.source)
         win = (o.get_name() or "?")[:18]
         if doc is None: key = (win, "-", "outside documents")
         else:

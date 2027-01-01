@@ -76,10 +76,11 @@ FAILED=0
 pass() { echo "ok    $1"; }
 fail() { echo "FAIL  $1"; FAILED=1; }
 
+readonly all_apps='apps = "all"' no_polling='poll_interval = "0s"'
 case $SCENARIO in
 launch-after)
     pkill -x TwoWin; sleep 1
-    capture_start 'apps = ["TwoWin"]' 'poll_interval = "0s"' || exit 1; sleep 2
+    capture_start 'apps = ["TwoWin"]' "$no_polling" || exit 1; sleep 2
     open ~/TwoWin.app; sleep 30
     capture_stop; pkill -x TwoWin
     records
@@ -93,7 +94,7 @@ launch-after)
 launch-before)
     pkill -x TwoWin; sleep 1
     open ~/TwoWin.app; sleep 3
-    capture_start 'apps = ["TwoWin"]' 'poll_interval = "0s"' || exit 1; sleep 30
+    capture_start 'apps = ["TwoWin"]' "$no_polling" || exit 1; sleep 30
     capture_stop; pkill -x TwoWin
     records
     ;;
@@ -101,7 +102,7 @@ background)
     pkill -x TwoWin; sleep 1
     open ~/TwoWin.app; sleep 3
     [[ "${1:-front}" == behind ]] && { open -a TextEdit "$NOTE"; sleep 2; }
-    capture_start 'apps = "all"' || exit 1; sleep 40
+    capture_start "$all_apps" || exit 1; sleep 40
     capture_stop; pkill -x TwoWin
     records TwoWin
     ;;
@@ -112,12 +113,12 @@ spaces)
     for window in Front Background; do
         axdrive attrs TwoWin "$window" 2>&1 | grep -E '^(AXTitle|AXMinimized|AXFullScreen) =|no element'
     done
-    capture_start 'apps = "all"' 'poll_interval = "0s"' || exit 1; sleep 35
+    capture_start "$all_apps" "$no_polling" || exit 1; sleep 35
     capture_stop; pkill -x TwoWin
     records TwoWin
     ;;
 dialogs)
-    capture_start 'apps = "all"' 'poll_interval = "0s"' || exit 1; sleep 3
+    capture_start "$all_apps" "$no_polling" || exit 1; sleep 3
     open -n ~/Alone.app --args 300; sleep 4
     open -n ~/Alone.app --args 1500; sleep 5
     capture_stop
@@ -127,7 +128,7 @@ safari)
     pkill -x Safari; sleep 2
     open -a Safari "file://$PAGES/tab2.html"; sleep 3
     open -a Safari "file://$PAGES/long.html"; sleep 10
-    capture_start 'apps = "all"' 'poll_interval = "0s"' || exit 1; sleep 20
+    capture_start "$all_apps" "$no_polling" || exit 1; sleep 20
     capture_stop
     records Safari | grep -v '^background '
     ;;
@@ -136,7 +137,7 @@ idle)
     shift
     for url in "$@"; do open -a "$app" "$url"; sleep 3; done
     sleep 5
-    capture_start 'apps = "all"' 'poll_interval = "0s"' || exit 1; sleep 60
+    capture_start "$all_apps" "$no_polling" || exit 1; sleep 60
     capture_stop
     records "$app" | grep -v '^background ' | head -20
     echo "unchanged reads: $(records "$app" | grep -c ', unchanged$')"
@@ -193,13 +194,13 @@ private)
     fi
     defaults write com.brave.Browser AppleLanguages '(de)'
     chromium_both "Brave Browser" --incognito
-    capture_start 'apps = "all"' 'poll_interval = "0s"' || exit 1; sleep 40
+    capture_start "$all_apps" "$no_polling" || exit 1; sleep 40
     capture_stop
     records > "$W/excluded.txt"
     # The mark comes before the start, because the sweep can start a segment before
     # capture_start returns.
     mark "private windows are captured"
-    capture_start 'apps = "all"' 'poll_interval = "0s"' 'private_windows = "capture"' || exit 1
+    capture_start "$all_apps" "$no_polling" 'private_windows = "capture"' || exit 1
     sleep 60
     capture_stop
     records | sed -n '/^== private windows are captured/,$p' > "$W/captured.txt"
@@ -245,7 +246,7 @@ terminals)
     chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     [[ -x "$chrome" ]] || chrome="$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     pkill -x Safari; sleep 2
-    capture_start 'apps = "all"' 'poll_interval = "0s"' || exit 1; sleep 2
+    capture_start "$all_apps" "$no_polling" || exit 1; sleep 2
     "$chrome" --user-data-dir="$profile" --no-first-run --no-default-browser-check \
         "file://$PAGES/terminal.html" > /dev/null 2>&1 &
     sleep 12

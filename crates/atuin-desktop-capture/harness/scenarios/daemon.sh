@@ -75,7 +75,7 @@ if can_focus; then
         sleep 5
     done
 fi
-echo "#### an error dialog for 2 s, then a notification with a login code"
+echo "#### show a temporary error dialog for 2 s, then a notification with a login code"
 zenity --error --text "Copy failed: no space left on device" > /dev/null 2>&1 &
 ALERT=$!
 wait_window zenity

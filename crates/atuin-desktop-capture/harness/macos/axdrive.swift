@@ -33,13 +33,13 @@ import ApplicationServices
 import Foundation
 
 @_silgen_name("responsibility_spawnattrs_setdisclaim")
-func responsibility_spawnattrs_setdisclaim(_ attrs: UnsafeMutablePointer<posix_spawnattr_t?>, _ disclaim: Int32) -> Int32
+func disclaimResponsibility(_ attrs: UnsafeMutablePointer<posix_spawnattr_t?>, _ disclaim: Int32) -> Int32
 
 func respawnDisclaimed() {
     if ProcessInfo.processInfo.environment["AXDRIVE_CHILD"] != nil { return }
     var attrs: posix_spawnattr_t?
     posix_spawnattr_init(&attrs)
-    _ = responsibility_spawnattrs_setdisclaim(&attrs, 1)
+    _ = disclaimResponsibility(&attrs, 1)
     setenv("AXDRIVE_CHILD", "1", 1)
     guard let resolved = Bundle.main.executablePath else { return }
     var argv: [UnsafeMutablePointer<CChar>?] = CommandLine.arguments.map { strdup($0) }

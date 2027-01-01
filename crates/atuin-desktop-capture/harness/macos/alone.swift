@@ -2,7 +2,7 @@
 import AppKit
 let ms = Int(CommandLine.arguments.dropFirst().first ?? "300") ?? 300
 final class Delegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ note: Notification) {
+    func applicationDidFinishLaunching(_: Notification) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Copy failed"

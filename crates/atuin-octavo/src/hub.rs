@@ -299,12 +299,7 @@ impl HubLogin {
     pub async fn upload_thread_messages(&self, batch: pb::ThreadBatch) -> Result<(), HubCallError> {
         let request = self.caller.request(pb::InsertThreadMessagesRequest::from(batch));
 
-        self.caller
-            .service
-            .clone()
-            .insert_thread_messages(request)
-            .await
-            .map_err(HubCallError::from)?;
+        self.caller.service.clone().insert_thread_messages(request).await?;
         Ok(())
     }
 
@@ -388,8 +383,7 @@ impl Caller {
 
     async fn who_am_i(&self) -> Result<UserId, HubCallError> {
         let request = self.request(pb::WhoAmIRequest {});
-        let user_id =
-            self.service.clone().who_am_i(request).await.map_err(HubCallError::from)?.into_inner();
+        let user_id = self.service.clone().who_am_i(request).await?.into_inner();
 
         if user_id.user_id.is_empty() {
             return Err(HubCallError::NoUserId);

@@ -51,7 +51,7 @@ impl ConnectError {
     pub(crate) fn nothing_listens(&self) -> bool {
         let source: &(dyn std::error::Error + 'static) = &self.source;
         std::iter::successors(Some(source), |err| err.source())
-            .filter_map(|err| err.downcast_ref::<std::io::Error>())
+            .filter_map(<dyn std::error::Error>::downcast_ref::<std::io::Error>)
             // `NotFound` is a missing socket, `ConnectionRefused` a stale one or an unbound port.
             .any(|err| {
                 matches!(

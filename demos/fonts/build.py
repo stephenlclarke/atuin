@@ -30,45 +30,7 @@ RANGES = [
 FILL = 0.9
 
 
-def build(plex_path: Path, symbols: TTFont, out: Path, style: str) -> int:
-    plex = TTFont(plex_path)
-    cell = plex["hmtx"]["zero"][0]
-    scale_em = plex["head"].unitsPerEm / symbols["head"].unitsPerEm
-    plex_cmap = plex.getBestCmap()
-    sym_cmap = symbols.getBestCmap()
-    sym_glyphs = symbols.getGlyphSet()
-    glyf, hmtx = plex["glyf"], plex["hmtx"]
-    order = list(plex.getGlyphOrder())
-
-    added = 0
-    for start, end in RANGES:
-        for code in range(start, end + 1):
-            if code in plex_cmap or code not in sym_cmap:
-                continue
-            src = sym_cmap[code]
-            bounds = symbols["glyf"][src]
-            bounds.recalcBounds(symbols["glyf"])
-            if not hasattr(bounds, "xMin"):
-                continue
-            width = (bounds.xMax - bounds.xMin) * scale_em
-            scale = scale_em * min(1.0, cell * FILL / width) if width else scale_em
-            dx = (cell - (bounds.xMax - bounds.xMin) * scale) / 2 - bounds.xMin * scale
-            pen = TTGlyphPen(None)
-            sym_glyphs[src].draw(TransformPen(pen, (scale, 0, 0, scale, dx, 0)))
-            name = f"uni{code:04X}"
-            glyph = pen.glyph()
-            glyph.recalcBounds(glyf)
-            glyf[name] = glyph
-            hmtx[name] = (cell, getattr(glyph, "xMin", 0))
-            order.append(name)
-            for table in plex["cmap"].tables:
-                if table.isUnicode():
-                    table.cmap[code] = name
-            added += 1
-    plex.setGlyphOrder(order)
-    glyf.glyphOrder = order
-    plex["maxp"].numGlyphs = len(order)
-
+def name_font(plex: TTFont, style: str) -> None:
     family = "Atuin Demo Mono"
     for record in plex["name"].names:
         match record.nameID:
@@ -80,6 +42,48 @@ def build(plex_path: Path, symbols: TTFont, out: Path, style: str) -> int:
                 record.string = f"{family} {style}"
             case 6:
                 record.string = f"AtuinDemoMono-{style}"
+
+
+def build(plex_path: Path, symbols: TTFont, out: Path, style: str) -> int:
+    plex = TTFont(plex_path)
+    cell = plex["hmtx"]["zero"][0]
+    scale_em = plex["head"].unitsPerEm / symbols["head"].unitsPerEm
+    plex_cmap = plex.getBestCmap()
+    sym_cmap = symbols.getBestCmap()
+    sym_glyphs = symbols.getGlyphSet()
+    glyf, hmtx = plex["glyf"], plex["hmtx"]
+    order = list(plex.getGlyphOrder())
+
+    added = 0
+    codes = (code for start, end in RANGES for code in range(start, end + 1))
+    for code in codes:
+        if code in plex_cmap or code not in sym_cmap:
+            continue
+        src = sym_cmap[code]
+        bounds = symbols["glyf"][src]
+        bounds.recalcBounds(symbols["glyf"])
+        if not hasattr(bounds, "xMin"):
+            continue
+        width = (bounds.xMax - bounds.xMin) * scale_em
+        scale = scale_em * min(1.0, cell * FILL / width) if width else scale_em
+        dx = (cell - (bounds.xMax - bounds.xMin) * scale) / 2 - bounds.xMin * scale
+        pen = TTGlyphPen(None)
+        sym_glyphs[src].draw(TransformPen(pen, (scale, 0, 0, scale, dx, 0)))
+        name = f"uni{code:04X}"
+        glyph = pen.glyph()
+        glyph.recalcBounds(glyf)
+        glyf[name] = glyph
+        hmtx[name] = (cell, getattr(glyph, "xMin", 0))
+        order.append(name)
+        for table in plex["cmap"].tables:
+            if table.isUnicode():
+                table.cmap[code] = name
+        added += 1
+    plex.setGlyphOrder(order)
+    glyf.glyphOrder = order
+    plex["maxp"].numGlyphs = len(order)
+
+    name_font(plex, style)
     plex.save(out)
     return added
 

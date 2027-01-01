@@ -19,12 +19,12 @@ if (Get-Module Atuin -ErrorAction Ignore) {
     }
 }
 
-if (!(Get-Command atuin -ErrorAction Ignore)) {
+if (-not (Get-Command atuin -ErrorAction Ignore)) {
     Write-Error "The 'atuin' executable needs to be available in the PATH."
     return
 }
 
-if (!(Get-Module PSReadLine -ErrorAction Ignore)) {
+if (-not (Get-Module PSReadLine -ErrorAction Ignore)) {
     Write-Error "Atuin requires the PSReadLine module to be installed."
     return
 }
@@ -93,8 +93,7 @@ New-Module -Name Atuin -ScriptBlock {
                 $process.BeginErrorReadLine()
             }
             catch {
-                # Ignore errors to avoid breaking the shell.
-                # An error would occur if the user removes atuin from the PATH, for instance.
+                Write-Verbose 'Atuin could not finish the history entry.'
             }
             finally {
                 $env:ATUIN_HISTORY_ID = $null
@@ -127,7 +126,7 @@ New-Module -Name Atuin -ScriptBlock {
             $env:ATUIN_HISTORY_ID = atuin history start --hook --command-from-env
         }
         catch {
-            # Ignore errors to avoid breaking the shell, see above.
+            Write-Verbose 'Atuin could not start the history entry.'
         }
         finally {
             $env:ATUIN_COMMAND_LINE = $prevCommandLine
@@ -230,7 +229,7 @@ New-Module -Name Atuin -ScriptBlock {
             Set-PSReadLineKeyHandler -Chord "UpArrow" -BriefDescription "Runs Atuin search" -ScriptBlock {
                 $line = Get-CommandLine
 
-                if (!$line.Contains("`n")) {
+                if (-not $line.Contains("`n")) {
                     Invoke-AtuinSearch -ExtraArgs "--shell-up-key-binding"
                 } else {
                     [Microsoft.PowerShell.PSConsoleReadLine]::PreviousLine()
@@ -264,6 +263,6 @@ New-Module -Name Atuin -ScriptBlock {
         $process.BeginErrorReadLine()
     }
     catch {
-        # Ignore errors from `prepare-search-index`; it's only an optimization.
+        Write-Verbose 'Atuin could not prepare the search index.'
     }
 } | Import-Module -Global

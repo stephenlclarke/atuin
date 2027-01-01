@@ -70,7 +70,7 @@ if "$ATUIN_BIN" setup --help 2>/dev/null | grep -q -- "--no-up-arrow"; then
   exit 0
 fi
 
-# TODO: Check which shell is in use
+# Older releases initialise each supported shell so that switching shells still works.
 # Use of single quotes around $() is intentional here
 # shellcheck disable=SC2016
 if ! grep -q "atuin init zsh" "${ZDOTDIR:-$HOME}/.zshrc"; then
@@ -84,10 +84,9 @@ if ! grep -q "atuin init bash" "$HOME/.bashrc"; then
   echo 'eval "$(atuin init bash)"' >> "$HOME/.bashrc"
 fi
 
-if [ -f "$HOME/.config/fish/config.fish" ]; then
-  if ! grep -q "atuin init fish" "$HOME/.config/fish/config.fish"; then
-    printf '\nif status is-interactive\n    atuin init fish | source\nend\n' >> "$HOME/.config/fish/config.fish"
-  fi
+if [ -f "$HOME/.config/fish/config.fish" ] &&
+   ! grep -q "atuin init fish" "$HOME/.config/fish/config.fish"; then
+  printf '\nif status is-interactive\n    atuin init fish | source\nend\n' >> "$HOME/.config/fish/config.fish"
 fi
 
 __atuin_install_agent_hook(){
@@ -200,11 +199,9 @@ else
   echo "  atuin login             Log in to an existing sync account"
 fi
 
-if [ "$ATUIN_NON_INTERACTIVE" != "yes" ]; then
-  if ! "$ATUIN_BIN" setup </dev/tty; then
-    echo ""
-    echo "Setup did not complete. You can run 'atuin setup' any time to finish."
-  fi
+if [ "$ATUIN_NON_INTERACTIVE" != "yes" ] && ! "$ATUIN_BIN" setup </dev/tty; then
+  echo ""
+  echo "Setup did not complete. You can run 'atuin setup' any time to finish."
 fi
 
 cat << EOF

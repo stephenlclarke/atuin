@@ -28,7 +28,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
         label.insertText("\n" + text, replacementRange: label.selectedRange())
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func applicationDidFinishLaunching(_: Notification) {
         let background = make("Background", "message 0", 100)
         let front = make("Front", "static page", 500)
         NSApp.activate(ignoringOtherApps: true)

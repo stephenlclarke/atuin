@@ -84,8 +84,9 @@ __atuin_update_preexec_backend() {
 }
 
 __atuin_preexec() {
+    local command_line=$1
     # Workaround for old versions of bash-preexec
-    if [[ ! ${BLE_ATTACHED-} ]]; then
+    if [[ ! ${BLE_ATTACHED-} && $BASH_COMMAND != "$command_line" ]]; then
         # In older versions of bash-preexec, the preexec hook may be called
         # even for the commands run by keybindings.  There is no general and
         # robust way to detect the command for keybindings, but at least we
@@ -93,13 +94,12 @@ __atuin_preexec() {
         # for a keybinding, the preexec hook for the user command will not
         # fire, so we instead set a fake ATUIN_HISTORY_ID here to notify
         # __atuin_precmd of this failure.
-        if [[ $BASH_COMMAND != "$1" ]]; then
-            case $BASH_COMMAND in
-                '__atuin_history'* | '__atuin_widget_run'* | '__atuin_bash42_dispatch'*)
-                    ATUIN_HISTORY_ID=__bash_preexec_failure__
-                    return 0 ;;
-            esac
-        fi
+        case $BASH_COMMAND in
+            '__atuin_history'* | '__atuin_widget_run'* | '__atuin_bash42_dispatch'*)
+                ATUIN_HISTORY_ID=__bash_preexec_failure__
+                return 0 ;;
+            *) : ;;
+        esac
     fi
 
     # Note: We update ATUIN_PREEXEC_BACKEND on every preexec because blesh's
@@ -107,14 +107,14 @@ __atuin_preexec() {
     __atuin_update_preexec_backend
 
     local id
-    id=$(ATUIN_SHELL=bash atuin history start --hook -- "$1" 2>/dev/null)
+    id=$(ATUIN_SHELL=bash atuin history start --hook -- "$command_line" 2>/dev/null)
     export ATUIN_HISTORY_ID=$id
     [[ -n ${__atuin_skip_output_markers:-} ]] || __atuin_mark_output_start
     __atuin_preexec_time=${EPOCHREALTIME-}
 }
 
 __atuin_precmd() {
-    local EXIT=$? __atuin_precmd_time=${EPOCHREALTIME-}
+    local exit_code=$? __atuin_precmd_time=${EPOCHREALTIME-}
 
     [[ ! $ATUIN_HISTORY_ID ]] && return 0
 
@@ -159,13 +159,14 @@ __atuin_precmd() {
         fi
     fi
 
-    [[ -n ${__atuin_skip_output_markers:-} ]] || __atuin_mark_output_end "$EXIT"
-    (atuin history end --hook --exit "$EXIT" ${duration:+"--duration=$duration"} -- "$ATUIN_HISTORY_ID" >/dev/null 2>&1 &)
+    [[ -n ${__atuin_skip_output_markers:-} ]] || __atuin_mark_output_end "$exit_code"
+    (atuin history end --hook --exit "$exit_code" ${duration:+"--duration=$duration"} -- "$ATUIN_HISTORY_ID" >/dev/null 2>&1 &)
     export ATUIN_HISTORY_ID=""
 }
 
 __atuin_set_ret_value() {
-    return ${1:+"$1"}
+    local code=${1:-$?}
+    return "$code"
 }
 
 __atuin_pre_bind_functions=()
@@ -420,19 +421,16 @@ __atuin_history() {
     # when the up key is supposed to cause the history movement in the original
     # binding.  We do this only for ble.sh because the up key always invokes
     # the history movement in the plain Bash.
-    if [[ ${BLE_ATTACHED-} && ${1-} == --shell-up-key-binding ]]; then
-        # When the current cursor position is not in the first line, the up key
-        # should move the cursor to the previous line.  While the selection is
-        # performed, the up key should not start the history search.
-        # shellcheck disable=SC2154 # Note: these variables are set by ble.sh
-        if [[ ${_ble_edit_str::_ble_edit_ind} == *$'\n'* || $_ble_edit_mark_active ]]; then
-            ble/widget/@nomarked backward-line
-            local status=$?
-            READLINE_LINE=$_ble_edit_str
-            READLINE_POINT=$_ble_edit_ind
-            READLINE_MARK=$_ble_edit_mark
-            return "$status"
-        fi
+    # Let ble.sh move up within a multiline command or an active selection.
+    # shellcheck disable=SC2154
+    if [[ ${BLE_ATTACHED-} && ${1-} == --shell-up-key-binding &&
+          ( ${_ble_edit_str::_ble_edit_ind} == *$'\n'* || $_ble_edit_mark_active ) ]]; then
+        ble/widget/@nomarked backward-line
+        local status=$?
+        READLINE_LINE=$_ble_edit_str
+        READLINE_POINT=$_ble_edit_ind
+        READLINE_MARK=$_ble_edit_mark
+        return "$status"
     fi
 
     # READLINE_LINE and READLINE_POINT are only supported by bash >= 4.0 or
@@ -795,6 +793,7 @@ atuin-bind() {
         atuin-ai-resume-emacs) command=${2/#"$widget"/__atuin_ai_resume --keymap-mode=emacs} ;;
         atuin-ai-resume-viins) command=${2/#"$widget"/__atuin_ai_resume --keymap-mode=vim-insert} ;;
         atuin-ai-resume-vicmd) command=${2/#"$widget"/__atuin_ai_resume --keymap-mode=vim-normal} ;;
+        *) : ;; # Custom commands pass through unchanged.
     esac
 
     __atuin_run_pre_bind_functions
