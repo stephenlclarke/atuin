@@ -16,10 +16,11 @@ section() {
 }
 
 verify_sha256() { # <sha256> <file>
+  local expected=$1 file=$2
   if command -v sha256sum >/dev/null; then
-    echo "$1  $2" | sha256sum -c -
+    printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
   else
-    echo "$1  $2" | shasum -a 256 -c -
+    printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c -
   fi
 }
 
@@ -30,14 +31,16 @@ DOWNLOADS_DIR="$HOME/.cache/downloads"
 mkdir -p "$DOWNLOADS_DIR"
 
 fetch_verified() { # <url> <sha256> <file>
-  if [ -f "$DOWNLOADS_DIR/$2" ] && verify_sha256 "$2" "$DOWNLOADS_DIR/$2" >/dev/null 2>&1; then
-    cp "$DOWNLOADS_DIR/$2" "$3"
+  local url=$1 expected=$2 destination=$3
+  local cached="$DOWNLOADS_DIR/$expected"
+  if [[ -f "$cached" ]] && verify_sha256 "$expected" "$cached" >/dev/null 2>&1; then
+    cp "$cached" "$destination"
     return
   fi
   # Explicit returns: `section` runs this on the left of &&, where set -e is off.
-  curl -fsSL --retry 5 --retry-all-errors -o "$3" "$1" || return
-  verify_sha256 "$2" "$3" || return
-  cp "$3" "$DOWNLOADS_DIR/$2"
+  curl -fsSL --retry 5 --retry-all-errors -o "$destination" "$url" || return
+  verify_sha256 "$expected" "$destination" || return
+  cp "$destination" "$cached"
 }
 
 # Downloaded .debs, kept by the `apt_debs` cache so later jobs can install

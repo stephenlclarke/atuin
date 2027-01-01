@@ -8,7 +8,7 @@
 # branch's entries to that branch, so main never restores them.
 set -euo pipefail
 
-if [ "${BUILDKITE_BRANCH:-}" = "${BUILDKITE_PIPELINE_DEFAULT_BRANCH:-main}" ]; then
+if [[ "${BUILDKITE_BRANCH:-}" == "${BUILDKITE_PIPELINE_DEFAULT_BRANCH:-main}" ]]; then
   exec buildkite-agent cache save "$@"
 fi
 
@@ -16,9 +16,9 @@ inexact="${TMPDIR:-/tmp}/cache-inexact"
 args=()
 skipped=()
 saving=0
-while [ $# -gt 0 ]; do
-  if [ "$1" = --name ] && [ $# -ge 2 ]; then
-    if [ -f "$inexact" ] && grep -qxF "$2" "$inexact"; then
+while (( $# > 0 )); do
+  if [[ "$1" == --name && $# -ge 2 ]]; then
+    if [[ -f "$inexact" ]] && grep -qxF -- "$2" "$inexact"; then
       args+=(--name "$2")
       saving=$((saving + 1))
     else
@@ -31,9 +31,9 @@ while [ $# -gt 0 ]; do
   fi
 done
 
-if [ ${#skipped[@]} -gt 0 ]; then
+if (( ${#skipped[@]} > 0 )); then
   echo "Not saving ${skipped[*]} on ${BUILDKITE_BRANCH:-?}: restored an exact entry."
 fi
-if [ "$saving" -gt 0 ]; then
+if (( saving > 0 )); then
   buildkite-agent cache save "${args[@]}"
 fi
