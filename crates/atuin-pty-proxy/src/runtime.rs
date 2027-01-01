@@ -50,8 +50,8 @@ pub fn main(options: RuntimeOptions) {
 
     // Everything but the emulator waits on I/O, so it all runs on this one thread: a multi-threaded
     // scheduler would start a worker per core in a process that sits under every interactive shell.
-    // Only the I/O and timer drivers are enabled, and the blocking pool starts no thread unless a
-    // terminal cannot be reopened.
+    // The blocking pool handles socket setup and inherited terminal I/O when a terminal cannot
+    // be reopened.
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -161,6 +161,17 @@ fn bind_socket(
     Ok((server, path))
 }
 
+async fn start_socket(
+    tty_name: Option<PathBuf>,
+) -> std::io::Result<Option<(SocketServer, atuin_common::fs::RemoveOnDropPath)>> {
+    let bound = tokio::task::spawn_blocking(move || bind_socket(tty_name))
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(bound
+        .inspect_err(|e| userio::log::error!("pty-proxy-server-init-failed", error = e.to_string()))
+        .ok())
+}
+
 async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let terminal::WindowSize {
         rows,
@@ -178,12 +189,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         })
         .map_err(|e| Error::OpenPty(e.into()))?;
 
-    let tty_name = pair.master.tty_name();
-    let server_and_path = tokio::task::spawn_blocking(move || bind_socket(tty_name))
-        .await
-        .map_err(std::io::Error::other)?
-        .inspect_err(|e| userio::log::error!("pty-proxy-server-init-failed", error = e.to_string()))
-        .ok();
+    let server_and_path = start_socket(pair.master.tty_name()).await?;
 
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>(64);
     let _emulator_handle = screen::spawn_emulator(rows, cols, msg_rx, screen::EmulatorOptions {
@@ -455,6 +461,27 @@ mod tests {
     use rstest::rstest;
 
     use super::{CommandBuilder, Stdin, Stdout, process_exit_code, set_child_env};
+
+    #[rstest]
+    #[tokio::test]
+    async fn proxy_socket_lasts_until_the_guard_is_dropped() {
+        let pair =
+            portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()).unwrap();
+        let (server, guard) = super::start_socket(pair.master.tty_name()).await.unwrap().unwrap();
+        let path = guard.0.clone();
+        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        drop(client);
+        drop(server);
+        assert!(tokio::fs::try_exists(&path).await.unwrap());
+        drop(guard);
+        assert!(!tokio::fs::try_exists(&path).await.unwrap());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn missing_terminal_path_leaves_the_proxy_without_a_socket() {
+        assert!(super::start_socket(None).await.unwrap().is_none());
+    }
 
     #[rstest]
     #[case::zero(0, 0)]
