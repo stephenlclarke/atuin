@@ -87,7 +87,7 @@ fn runnable_on_windows(path: Cow<'_, Path>) -> Option<Cow<'_, Path>> {
     let extensions = crate::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
     let mut extensions = extensions.split(';').filter(|ext| !ext.is_empty());
     // Every `PATHEXT` extension is UTF-8, so an extension that isn't can't match one.
-    if let Some(own) = path.extension().and_then(|ext| ext.to_str())
+    if let Some(own) = path.extension().and_then(std::ffi::OsStr::to_str)
         && extensions
             .clone()
             .any(|ext| ext.strip_prefix('.').is_some_and(|ext| ext.eq_ignore_ascii_case(own)))

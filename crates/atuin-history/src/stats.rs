@@ -205,7 +205,7 @@ pub fn pretty_print(stats: Stats, ngram_size: usize, theme: &Theme) {
     let column_widths = stats
         .top
         .iter()
-        .map(|(commands, _)| commands.iter().map(|c| c.len()).collect::<Vec<usize>>())
+        .map(|(commands, _)| commands.iter().map(String::len).collect::<Vec<usize>>())
         .fold(vec![0; ngram_size], |acc, item| {
             acc.iter().zip(item.iter()).map(|(a, i)| *std::cmp::max(a, i)).collect()
         });
@@ -330,10 +330,7 @@ pub fn compute<'a>(
     Some(Stats {
         unique_commands: unique,
         total_commands: total_unignored,
-        top: top
-            .into_iter()
-            .map(|t| (t.0.into_iter().map(|s| s.to_string()).collect(), t.1))
-            .collect(),
+        top: top.into_iter().map(|t| (t.0.into_iter().map(str::to_owned).collect(), t.1)).collect(),
     })
 }
 

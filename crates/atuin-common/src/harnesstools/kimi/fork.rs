@@ -53,8 +53,11 @@ fn workspace(
             && cwd.is_dir(),
         "missing or inconsistent Kimi session index entry",
     )?;
-    let bucket =
-        dir.parent().and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or_default();
+    let bucket = dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default();
     let catalog: Value = serde_json::from_str(projects)?;
     let project = &catalog["projects"][bucket];
     let root = entry.get("projectRoot").unwrap_or(&entry["workDir"]);

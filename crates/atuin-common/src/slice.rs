@@ -95,7 +95,7 @@ where
             seen_heap.as_mut_slice()
         };
         for item in self.iter {
-            match self.slice.binary_search_by_key(&item, |s| s.borrow()) {
+            match self.slice.binary_search_by_key(&item, std::borrow::Borrow::borrow) {
                 Ok(pos) => seen[pos] = true,
                 Err(_) => return false,
             }

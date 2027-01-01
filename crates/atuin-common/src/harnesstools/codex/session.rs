@@ -853,7 +853,7 @@ fn first_own_meta(path: &Path, session: &SessionId) -> Option<serde_json::Value>
 fn base_tail(path: &Path, base: &SessionId, end: u64) -> Option<MessageId> {
     let is_digits = |dir: &Path| {
         dir.file_name()
-            .and_then(|n| n.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
     };
     // `<root>/<yyyy>/<mm>/<dd>/<file>`, or flat in the archive.

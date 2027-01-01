@@ -194,7 +194,7 @@ fn from_string(name: &str) -> Result<Color, String> {
                 .collect::<Vec<char>>()
                 .chunks(2)
                 .map(|pair| u8::from_str_radix(pair.iter().collect::<String>().as_str(), 16))
-                .filter_map(|n| n.ok())
+                .filter_map(std::result::Result::ok)
                 .collect();
             if vec.len() != 3 {
                 return Err("Could not parse 3 hex values from string".into());

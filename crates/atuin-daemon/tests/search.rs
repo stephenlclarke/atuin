@@ -165,7 +165,7 @@ mod unix {
             query_id,
             filter_mode,
             context: Some(context),
-            shells: OrFilter::from_list(shells.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            shells: OrFilter::from_list(shells.iter().map(ToString::to_string).collect::<Vec<_>>())
                 .unwrap_or_default(),
         };
         let mut stream = client.search(params).await.unwrap();

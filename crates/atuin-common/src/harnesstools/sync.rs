@@ -437,7 +437,7 @@ fn keep_backup(
 /// whatever its extension.
 fn backup_path(path: &Path, backups: &Path, at: jiff::Timestamp, n: u32) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_string_lossy();
-    let ext = path.extension().map_or_else(|| "jsonl".into(), |e| e.to_string_lossy());
+    let ext = path.extension().map_or_else(|| "jsonl".into(), std::ffi::OsStr::to_string_lossy);
     let when = at.strftime("%Y%m%dT%H%M%S%.3fZ");
     let again = if n == 0 {
         String::new()

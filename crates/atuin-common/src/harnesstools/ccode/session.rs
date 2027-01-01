@@ -135,7 +135,7 @@ fn is_transcript(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let parts: Vec<_> = relative.components().map(|c| c.as_os_str()).collect();
+    let parts: Vec<_> = relative.components().map(std::path::Component::as_os_str).collect();
     let Some(stem) = parts.last().and_then(|name| name.to_str()?.strip_suffix(".jsonl")) else {
         return false;
     };

@@ -279,7 +279,7 @@ struct Rollout {
 impl Rollout {
     async fn read(path: &Path, pool: &BlockingPool) -> Result<Self, SyncError> {
         let bytes = tokio::fs::read(path).await?;
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let stem = path.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
         let session = session_id_of(stem);
         let reader = CodexSession::open(session.clone(), path.to_path_buf(), pool.clone());
         let mut lines = std::pin::pin!(reader.messages_from(None));

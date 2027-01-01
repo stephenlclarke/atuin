@@ -210,7 +210,7 @@ impl Filter {
             parts.push(format!("query {:?}", self.terms.join(" ")));
         }
         if !self.roles.is_empty() {
-            let roles: Vec<&str> = self.roles.iter().map(|r| r.into()).collect();
+            let roles: Vec<&str> = self.roles.iter().map(Into::into).collect();
             parts.push(format!("roles {}", roles.join(", ")));
         }
         parts.join(", ")

@@ -261,7 +261,7 @@ impl PartialEq<str> for Ellipsized<'_> {
                 ..
             } => [head, indicator.as_ref(), tail]
                 .into_iter()
-                .try_fold(other, |rest, piece| rest.strip_prefix(piece))
+                .try_fold(other, str::strip_prefix)
                 .is_some_and(str::is_empty),
         }
     }

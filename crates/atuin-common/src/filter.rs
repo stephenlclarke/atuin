@@ -110,7 +110,7 @@ impl<L: FilterStorage> OrFilter<L> {
         if self.is_all() {
             return true;
         }
-        self.inner.as_ref().binary_search_by_key(&item, |item| item.borrow()).is_ok()
+        self.inner.as_ref().binary_search_by_key(&item, Borrow::borrow).is_ok()
     }
 
     /// Turn this filter into a list of the items in the filter.

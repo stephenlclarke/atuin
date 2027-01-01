@@ -235,7 +235,7 @@ pub(crate) fn legacy_folder(root: &Path, id: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
-                .and_then(|name| name.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .is_some_and(|name| name.starts_with("session_") && name.ends_with(short))
         })
         .find(|path| {
@@ -838,7 +838,7 @@ fn read_base(dir: &Path, generation: Generation, identity: &Identity) -> std::io
         .filter(|path| {
             let path = Path::new(path);
             path.parent() == Some(Path::new(JOURNAL_DIR))
-                && path.file_name().and_then(|n| n.to_str()).is_some_and(is_plain_name)
+                && path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(is_plain_name)
         })
         .map(|path| dir.join(path));
     let mut recorded = Recorded::default();

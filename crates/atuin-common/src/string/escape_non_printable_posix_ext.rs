@@ -58,7 +58,8 @@ pub trait EscapeNonPrintablePosixExt: AsRef<str> {
             return Cow::Borrowed(s);
         }
 
-        let lines: Vec<_> = s.split('\n').map(|line| line.escape_non_printable()).collect();
+        let lines: Vec<_> =
+            s.split('\n').map(EscapeNonPrintablePosixExt::escape_non_printable).collect();
         Cow::Owned(lines.join("\n"))
     }
 }

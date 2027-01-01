@@ -384,7 +384,8 @@ fn project(catalog: &mut Value, cwd: &str) -> io::Result<(String, bool)> {
         STORE,
     )?;
     if create {
-        let name = Path::new(cwd).file_name().and_then(|v| v.to_str()).unwrap_or("workspace");
+        let name =
+            Path::new(cwd).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("workspace");
         let now = Timestamp::now().to_string();
         catalog["projects"][&bucket] =
             json!({"root":cwd,"name":name,"kind":"implicit","created_at":now,"last_opened_at":now});

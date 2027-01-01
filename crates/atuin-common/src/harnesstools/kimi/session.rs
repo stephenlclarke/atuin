@@ -292,7 +292,7 @@ impl KimiState {
     /// subagents.
     pub(crate) fn read_for(transcript: &Path) -> Self {
         let agent_dir = transcript.parent();
-        let agent = agent_dir.and_then(Path::file_name).and_then(|name| name.to_str());
+        let agent = agent_dir.and_then(Path::file_name).and_then(std::ffi::OsStr::to_str);
         let Some(session_dir) = agent_dir.and_then(Path::parent).and_then(Path::parent) else {
             return Self::default();
         };

@@ -108,7 +108,7 @@ pub(crate) fn locate(root: &Path, id: &str) -> Option<PathBuf> {
 fn session_of(root: &Path, path: &Path) -> Option<SessionId> {
     let mut parts = path.strip_prefix(root).ok()?.components();
     let id = parts.next()?.as_os_str().to_str()?;
-    let rest: Vec<_> = parts.map(|part| part.as_os_str()).collect();
+    let rest: Vec<_> = parts.map(std::path::Component::as_os_str).collect();
     let session_file = rest == [".system_generated", "logs", TRANSCRIPT_FILE] || rest == [SIDECAR];
     (resume::is_plain_name(id) && session_file).then(|| SessionId::from(id.to_owned()))
 }

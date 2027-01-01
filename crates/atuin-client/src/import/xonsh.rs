@@ -66,7 +66,7 @@ fn load_sessions(hist_dir: &Path) -> Result<Vec<HistoryData>> {
     let mut sessions = vec![];
     for entry in fs::read_dir(hist_dir)? {
         let p = entry?.path();
-        let ext = p.extension().and_then(|e| e.to_str());
+        let ext = p.extension().and_then(std::ffi::OsStr::to_str);
         if p.is_file()
             && ext == Some("json")
             && let Some(data) = load_session(&p)?
