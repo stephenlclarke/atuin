@@ -1826,6 +1826,43 @@ atuin.config = { org = "other" }"#,
             active_uploads: true,
             active_org: Some("shared".to_owned()),
         };
+        // The primary query misses. A fallback hits the private fork and must apply
+        // exactly the same privacy checks as a direct search.
+        let seen = HashSet::new();
+        let mut search = ThreadSearch {
+            session_id: None,
+            seen_thread_ids: &seen,
+            prompt: None,
+            alternative: "secret_fork_canary_token",
+            queries: vec!["unrelated".into()],
+            hits: Vec::new(),
+        };
+        search
+            .collect(
+                ThreadSource::Local {
+                    db: &ai_db,
+                    used_octavo_tools: false,
+                    privacy: Some(&offline),
+                },
+                "unrelated",
+            )
+            .await;
+        assert_eq!(search.queries, ["unrelated", "secret_fork_canary_token"]);
+        assert!(search.hits.is_empty());
+        search
+            .collect(
+                ThreadSource::Local {
+                    db: &ai_db,
+                    used_octavo_tools: false,
+                    privacy: None,
+                },
+                "unrelated",
+            )
+            .await;
+        assert_eq!(search.queries.len(), 2);
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.hits[0].local_handle.as_ref(), Some(&fork_handle));
+
         assert!(!offline.allows_personal());
         assert_eq!(hits.len(), 1);
         assert!(

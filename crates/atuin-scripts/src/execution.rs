@@ -327,6 +327,25 @@ mod tests {
     };
     use crate::store::script::Script;
 
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn interactive_input_is_forwarded_in_order_and_closed() {
+        let mut session=execute_script_with_umask(
+            r#"read -r first && read -r second && ! read -r extra && [ "$first/$second" = "one/two" ]"#.into(),
+            "/bin/sh".into(),None,
+        ).await.unwrap();
+        for line in ["one\n", "two\n"] {
+            session.stdin_tx.send(line.into()).await.unwrap();
+        }
+        drop(session.stdin_tx);
+        let status =
+            tokio::time::timeout(std::time::Duration::from_secs(10), session.exit_code_rx.recv())
+                .await
+                .unwrap();
+        assert_eq!(status, Some(0));
+    }
+
     #[rstest]
     #[case::default_bash("", "#!/usr/bin/env bash")]
     #[case::bare_interpreter("/usr/bin/env python3", "#!/usr/bin/env python3")]

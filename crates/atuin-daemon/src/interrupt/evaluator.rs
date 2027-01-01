@@ -542,6 +542,63 @@ mod tests {
     use super::*;
 
     #[rstest]
+    fn judge_prompt_includes_candidate_details_and_sorts_seen_ids() {
+        let context = RecentContext::new("/work", 1);
+        let input = SnapshotInput {
+            trigger: TriggerKind::ToolError,
+            session_id: Some("active"),
+            context: &context,
+            seen_thread_ids: &HashSet::from(["z".to_owned(), "a".to_owned()]),
+        };
+        let thread = CandidateThread {
+            thread_id: "older".into(),
+            native_session_id: None,
+            matched_session_id: None,
+            parent_session_id: None,
+            author: Some("alice".into()),
+            org_slug: Some("team".into()),
+            cwd: Some("/src".into()),
+            harness: "test".into(),
+            timestamp: "today".into(),
+            inspect_tool: Some(InspectTool::GetThread),
+            title: Some("build".into()),
+            snippet: "compiler".into(),
+            tail_excerpt: Some("fixed".into()),
+        };
+        let history = CandidateHistory {
+            history_id: None,
+            command: "cargo test".into(),
+            timestamp: Some("yesterday".into()),
+            exit_code: Some(1),
+            cwd: Some("/src".into()),
+            output_snippet: Some("failed".into()),
+        };
+        let bare = CandidateHistory {
+            timestamp: None,
+            exit_code: None,
+            cwd: None,
+            output_snippet: None,
+            command: "pwd".into(),
+            history_id: None,
+        };
+        let prompt = build_judge_prompt(&input, &CandidateBundle {
+            threads: vec![thread],
+            history: vec![history, bare],
+            queries: Vec::new(),
+        });
+        assert!(prompt.starts_with(JUDGE_THREAD_MARKER));
+        assert!(prompt.contains("alreadySeenThreadIds: a, z"));
+        assert!(prompt.contains(
+            "threadId=older | author=alice | orgSlug=team | harness=test | timestamp=today | \
+             inspectTool=get_thread | cwd=/src"
+        ));
+        assert!(prompt.contains("title: build\nsnippet: compiler\nrecent_messages:\nfixed"));
+        assert!(prompt.contains(
+            "- cargo test (at=yesterday | exit=1 | cwd=/src)\n  output: failed\n- pwd\n"
+        ));
+    }
+
+    #[rstest]
     fn parses_strict_and_fenced_verdicts() {
         let raw = r#"```json
 {"action":"interrupt","threadId":"0199abcd","author":"ellie","orgSlug":"atuin","harness":"claude-code","timestamp":"2026-10-01T12:00Z","summary":"Fixed E0308\nby adding Box::pin","inspectTool":"get_thread"}

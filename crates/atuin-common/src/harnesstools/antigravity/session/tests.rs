@@ -722,3 +722,46 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
     assert_eq!(parent(&rows[0].1), Some("u1".to_owned()));
     assert_eq!(rows[0].1.cwd().as_deref(), Some(Path::new("/work/project")));
 }
+
+#[rstest]
+fn planner_preserves_call_order_and_resets_pending_on_the_next_answer() {
+    let mut reader = Reader::default();
+    let response = pb::PlannerResponse {
+        thinking: "notes".into(),
+        response: "answer".into(),
+        tool_calls: vec![
+            pb::ToolCall {
+                id: String::new(),
+                name: "read".into(),
+                arguments_json: r#"{"n":1}"#.into(),
+            },
+            pb::ToolCall {
+                id: "given".into(),
+                name: "list".into(),
+                arguments_json: "unfinished".into(),
+            },
+        ],
+    };
+    let (role, parts, stop) = reader.planner_row("step", Some(response));
+    assert_eq!(role, Role::Assistant);
+    assert_eq!(stop, Some(StopReason::ToolUse));
+    let [
+        Content::Reasoning(reason),
+        Content::Text(text),
+        Content::ToolUse(first),
+        Content::ToolUse(second),
+    ] = parts.as_slice()
+    else {
+        panic!("unexpected planner row")
+    };
+    assert_eq!(reason, "notes");
+    assert_eq!(text, "answer");
+    assert_eq!(first.input, json!({"n":1}));
+    assert_eq!(second.input, json!("unfinished"));
+    assert_eq!(first.id, ToolCallId::from("step:0".to_owned()));
+    assert_eq!(second.id, ToolCallId::from("given".to_owned()));
+    assert_eq!(reader.pending, VecDeque::from([first.id.clone(), second.id.clone()]));
+    let (_, parts, stop) = reader.planner_row("next", None);
+    assert!(parts.is_empty() && reader.pending.is_empty());
+    assert_eq!(stop, Some(StopReason::EndTurn));
+}

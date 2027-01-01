@@ -2801,6 +2801,73 @@ mod tests {
     }
 
     #[rstest]
+    #[case("one two   ", "one ")]
+    #[case("one\t日本語", "one\t")]
+    #[case("only", "")]
+    #[case("   ", "")]
+    #[case("", "")]
+    fn delete_word_stops_at_the_previous_separator(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] input: &str,
+        #[case] remaining: &str,
+    ) {
+        state.search.input = input.to_owned().into();
+        state.search.input.end();
+        let result = state.execute_action(&Action::DeleteToWordBoundary, &settings);
+        assert!(matches!(result, InputAction::Continue));
+        assert_eq!(state.search.input.as_str(), remaining);
+    }
+
+    #[rstest]
+    fn empty_inspector_displays_a_message(mut state: State, settings: Arc<Settings>) {
+        state.tab_index = 1;
+        state.results_len = 0;
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("(none)");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| state.draw(f, &[], None, None, &settings, theme, false)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(text.contains("Nothing to inspect"));
+    }
+
+    #[rstest]
+    fn inspector_navigation_leaves_the_results_selection_alone(
+        mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        state.tab_index = 1;
+        state.inspecting_state.browser.select_view(InspectorView::Session);
+        let previous = atuin_client::history::HistoryId::new(atuin_common::utils::uuid_v7());
+        let next = atuin_client::history::HistoryId::new(atuin_common::utils::uuid_v7());
+        state.inspecting_state.previous = Some(previous);
+        state.inspecting_state.next = Some(next);
+        for (action, expected) in [
+            (Action::SelectNext, next),
+            (Action::SelectPrevious, previous),
+            (Action::ScrollPageDown, next),
+            (Action::ScrollPageUp, previous),
+            (Action::ScrollHalfPageDown, next),
+            (Action::ScrollHalfPageUp, previous),
+        ] {
+            assert!(matches!(state.execute_action(&action, &settings), InputAction::Redraw));
+            assert_eq!(state.inspecting_state.current, Some(expected));
+        }
+        for action in
+            [Action::ScrollToScreenTop, Action::ScrollToScreenMiddle, Action::ScrollToScreenBottom]
+        {
+            assert!(matches!(state.execute_action(&action, &settings), InputAction::Continue));
+        }
+        assert_eq!(state.results_state.selected(), 0);
+    }
+
+    #[rstest]
     fn deleting_the_only_result_keeps_selection_at_zero(
         #[with(KeymapMode::Emacs, 1)] mut state: State,
     ) {
