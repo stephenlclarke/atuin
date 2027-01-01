@@ -608,7 +608,6 @@ dependencies = [
  "atuin-common",
  "atuin-desktop-capture",
  "atuin-domain",
- "atuin-history",
  "atuin-kv",
  "atuin-octavo",
  "atuin-scripts",

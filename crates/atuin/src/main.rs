@@ -9,6 +9,8 @@ use clap::builder::styling::{AnsiColor, Effects};
 use clap_couture::{Couture, CoutureParser};
 use command::AtuinCmd;
 use eyre::Result;
+// The pinned version guards against building with an unreviewed dependency resolution.
+use locked_tripwire as _;
 
 use crate::error::CliError;
 use crate::i18n::fl;
