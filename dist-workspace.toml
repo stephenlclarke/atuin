@@ -14,7 +14,9 @@ installers = ["shell", "powershell", "msi"]
 # Do not regenerate `crates/atuin/wix/main.wxs`. The installer is customized by
 # hand to support installing both user-mode (%LOCALUSER%) and also system
 # (Program Files) atuin.
-allow-dirty = ["msi"]
+# The fork post-processes the CI template. The plan job and fork coverage
+# regenerate and compare the complete file with .github/dist-workflow.py.
+allow-dirty = ["msi", "ci"]
 github-build-setup = "../build-setup.yml"
 # Submit each stable release to WinGet. dist skips publish jobs for
 # prereleases, so the daily betas never reach it.
