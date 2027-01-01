@@ -562,3 +562,63 @@ fn assert_search_copies_with_osc52(setup: &Path, vars: BTreeMap<String, String>)
 
     assert_eq!(pty.wait_for_osc52_copy("c"), format!("echo {marker}"));
 }
+
+#[cfg(feature = "sync")]
+#[rstest]
+#[case::cancel(false, false)]
+#[case::skip(true, false)]
+#[case::import(true, true)]
+fn setup_imports_only_after_confirmation(#[case] apply: bool, #[case] import: bool) {
+    let env = FreshEnv::new();
+    let rc = env.home().join(".bashrc");
+    let history = env.home().join(".bash_history");
+    let original = "# user's shell settings\n";
+    std::fs::write(&rc, original).unwrap();
+    std::fs::write(&history, "printf setup-test-command\n").unwrap();
+    let args = [
+        "--norc",
+        "-c",
+        "exec atuin setup --no-daemon --no-threads --no-output-capture --shells bash --sync off \
+         --no-mods --no-mcp --no-agent-history",
+    ];
+    let vars = BTreeMap::from([
+        ("NO_COLOR".into(), "1".into()),
+        ("PATH".into(), format!("{}/bin:/usr/bin:/bin", env.home().display())),
+        ("HISTFILE".into(), history.display().to_string()),
+    ]);
+    let mut term = PtyShell::spawn(Path::new("/bin/bash"), &args.map(String::from), &env, &vars);
+    let screen = term.wait_for("What should Atuin capture?");
+    assert!(screen.contains("1 command in your bash history"), "{screen}");
+    term.resize(14, 80);
+    term.wait_for("Continue");
+    // Down stops at Continue even when the available options vary by platform.
+    let advance = || {
+        term.send(&[b'j'; 20]);
+        term.send_enter();
+    };
+    advance();
+    term.wait_for("Where should Atuin sync?");
+    term.send(b"\x7f");
+    term.wait_for("What should Atuin capture?");
+    term.resize(32, 100);
+    if apply {
+        advance();
+        term.wait_for("Where should Atuin sync?");
+        advance();
+        term.wait_for("1 command from bash");
+        term.send(if import {
+            b"j\r"
+        } else {
+            b"\x1b"
+        });
+        term.wait_for("atuin is ready");
+    } else {
+        term.send(b"\x03");
+        term.wait_for("Setup cancelled");
+    }
+    assert!(term.wait_for_exit().success());
+    let contents = std::fs::read_to_string(rc).unwrap();
+    assert!(contents.starts_with(original));
+    assert_eq!(contents.contains("atuin init bash"), apply, "{contents}");
+    assert_eq!(history_lines(&env).contains("setup-test-command"), import);
+}

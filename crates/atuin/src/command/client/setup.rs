@@ -866,6 +866,14 @@ enum Account {
     Unknown,
 }
 
+const fn command_label(commands: usize) -> &'static str {
+    if commands == 1 {
+        "command"
+    } else {
+        "commands"
+    }
+}
+
 /// What setup offers to import, for the daemon to do in the background.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Offer {
@@ -966,10 +974,10 @@ async fn import(offer: &Offer, tx: &Updates, wait: bool, daemon: bool) {
     };
 
     if let Some((shell, commands)) = offer.history {
-        let commands = count(commands);
-        send(tx, Step::History, Status::Running(format!("Importing {commands} commands")));
+        let commands = format!("{} {}", count(commands), command_label(commands));
+        send(tx, Step::History, Status::Running(format!("Importing {commands}")));
         let status = match history(shell, wait).await {
-            Ok(()) => Status::Done(format!("{done} {commands} commands{later}")),
+            Ok(()) => Status::Done(format!("{done} {commands}{later}")),
             Err(e) => Status::Failed(format!(
                 "Couldn't import your shell history ({e:#}). Try `atuin import auto`"
             )),

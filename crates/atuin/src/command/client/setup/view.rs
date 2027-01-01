@@ -1809,7 +1809,7 @@ fn found_lines(found: &Found) -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             Span::raw("  Found "),
             Span::raw(count(commands)).bold(),
-            Span::raw(format!(" commands in your {shell} history")),
+            Span::raw(format!(" {} in your {shell} history", super::command_label(commands))),
         ]));
     }
     if !found.agents.is_empty() {
@@ -1902,7 +1902,8 @@ impl Import {
         let mut lines = title([]);
         lines.push(Line::from("  Import what's already here?".bold()));
         if let Some((shell, commands)) = offer.history {
-            let about = format!("{} commands from {shell}", count(commands));
+            let about =
+                format!("{} {} from {shell}", count(commands), super::command_label(commands));
             lines.push(choice(
                 Focus::at(self.row, Row::Shell),
                 self.history,
