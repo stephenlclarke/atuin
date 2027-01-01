@@ -1102,6 +1102,150 @@ mod tests {
         assert!(matches!(passed, Some(Some(Msg::Data(output))) if output.data() == b"done"));
     }
 
+    async fn respond(socket: &mut Socket, method: &str, payload: Value) -> Value {
+        let request = next_json(socket).await.unwrap();
+        assert_eq!(request["method"], method);
+        let response = json!({"type":"response","id":request["id"],"payload":payload});
+        socket.send(Message::text(response.to_string())).await.unwrap();
+        request["payload"].clone()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn moving_a_window_detaches_only_the_previous_session() {
+        let (socket, mut rex) = sockets().await;
+        let mut control = Control {
+            socket,
+            calls: 0,
+            session: None,
+        };
+        let server = async {
+            for (step, session) in ["first", "first", "new"].into_iter().enumerate() {
+                let found = json!({"results":[{"target":{"session_id":session}}]});
+                let target = respond(&mut rex, "target.resolve", found).await;
+                assert_eq!(target["queries"], json!(["block"]));
+                if session == "new" {
+                    let old = respond(&mut rex, "session.detach", json!({})).await;
+                    assert_eq!(old["session_id"], "first");
+                }
+                if step != 1 {
+                    let attached = respond(&mut rex, "session.attach", json!({})).await;
+                    assert_eq!(attached["session_id"], session);
+                }
+            }
+        };
+        let client = async {
+            for session in ["first", "first", "new"] {
+                let block = control.attach("block").await.unwrap();
+                assert_eq!(block.session, session);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn the_visible_rows_can_span_several_replies() {
+        let (socket, mut rex) = sockets().await;
+        let mut control = Control {
+            socket,
+            calls: 0,
+            session: None,
+        };
+        let server = async {
+            rex.send(Message::text(r#"{"type":"event"}"#)).await.unwrap();
+            let first = respond(
+                &mut rex,
+                "com.superlogical.terminal.format",
+                json!({"id":"part","total":1000,"content":"old"}),
+            )
+            .await;
+            assert_eq!(first["args"]["format"], "vt");
+            let a = respond(
+                &mut rex,
+                "com.superlogical.terminal.blob_read",
+                json!({"data":"�old\r\nline","eof":false}),
+            )
+            .await;
+            assert_eq!(a["args"]["offset"], 1000 - 2 * 3 * 64 - 64);
+            let b = respond(
+                &mut rex,
+                "com.superlogical.terminal.blob_read",
+                json!({"data":"\r\nend","eof":true}),
+            )
+            .await;
+            assert_eq!(b["args"]["offset"], 1000 - 2 * 3 * 64 - 64 + 10);
+        };
+        let block = Block {
+            session: "s".into(),
+            id: "b".into(),
+        };
+        let (_, screen) = tokio::join!(server, shown(&mut control, &block, 2, 3));
+        assert_eq!(screen.unwrap(), b"line\r\nend");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_terminal_stream_starts_at_the_size_and_ends_with_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = Address {
+            server: dir.path().to_path_buf().joined("stream.sock"),
+            block: "b".into(),
+        };
+        let listener = tokio::net::UnixListener::bind(&address.server).unwrap();
+        let (socket, mut rex) = sockets().await;
+        let mut control = Control {
+            socket,
+            calls: 0,
+            session: None,
+        };
+        let server = async {
+            let ticket = URL_SAFE_NO_PAD.encode(b"fixture");
+            let req = respond(&mut rex, "data.connect", json!({"ticket":ticket})).await;
+            assert_eq!(req["data_ref_id"], "terminal");
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut data = accept_hdr_async(stream, |req: &Request, mut response: Response| {
+                assert_eq!(req.uri().path(), "/api/data");
+                response
+                    .headers_mut()
+                    .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(TERMINAL_PROTOCOL));
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            assert_eq!(next_binary(&mut data).await.unwrap(), b"\x01fixture");
+            let mut welcome = vec![0x81; 24];
+            welcome.extend(NONCE.to_le_bytes());
+            data.send(Message::binary(welcome)).await.unwrap();
+            let start = format!("snapshot{}hello", resize(30, 90));
+            data.send(Message::binary(start.into_bytes())).await.unwrap();
+            let end =
+                format!("{}bye{}ignored", resize(35, 95), notice(r#"{"type":"child_exited"}"#));
+            data.send(Message::binary(end.into_bytes())).await.unwrap();
+            // Keep both streams open until the child exit notice ends the reader.
+            drop(data.next().await);
+        };
+        let client = async {
+            let block = Block {
+                session: "s".into(),
+                id: address.block.clone(),
+            };
+            let attached = Attached::new(&mut control, &address, block).await.unwrap();
+            assert_eq!(attached.size, (30, 90));
+            let (tx, mut rx) = mpsc::channel(8);
+            pass_output(&mut control, &address, attached, &tx).await;
+            assert!(matches!(rx.try_recv(),Ok(Msg::Data(out)) if out.data()==b"hello"));
+            assert!(matches!(rx.try_recv(), Ok(Msg::Resize { rows: 35, cols: 95 })));
+            assert!(matches!(rx.try_recv(),Ok(Msg::Data(out)) if out.data()==b"bye"));
+            assert!(rx.try_recv().is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+    }
+
     proptest! {
         #[rstest]
         fn reads_may_cut_the_stream_anywhere(cuts in prop::collection::vec(0..200_usize, 0..8)) {

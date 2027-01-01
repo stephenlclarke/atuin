@@ -982,4 +982,81 @@ mod tests {
         };
         assert_eq!(decide(&tmux_in_kitty(clients), &hints(&[]), options, size).err(), refused);
     }
+
+    #[rstest]
+    #[case(BackendChoice::Kitty, "kitty, direct, cells")]
+    #[case(BackendChoice::Sixel, "sixel,")]
+    fn a_forced_backend_needs_no_reply(
+        size: WindowSize,
+        #[case] backend: BackendChoice,
+        #[case] expected: &str,
+    ) {
+        let options = ProbeOptions {
+            backend,
+            ..Default::default()
+        };
+        let result = decide(&Answers::default(), &hints(&[]), options, size).unwrap();
+        let description = result.caps.to_string();
+        assert!(description.contains(expected), "{description}");
+        let auto = decide(&Answers::default(), &hints(&[]), ProbeOptions::default(), size);
+        assert!(matches!(auto, Err(Unsupported::NoAnswer { .. })));
+    }
+
+    #[rstest]
+    #[case(Unsupported::NoGraphics{terminal:TerminalName::Neovim},"plain kitty")]
+    #[case(Unsupported::NoGraphics{terminal:TerminalName::TerminalApp},"Terminal.app")]
+    #[case(Unsupported::NoGraphics{terminal:TerminalName::VsCode},"enableImages")]
+    #[case(Unsupported::NoGraphics{terminal:TerminalName::Vte},"sixel")]
+    #[case(Unsupported::BrokenGraphics{terminal:TerminalName::Zellij},"outside zellij")]
+    #[case(Unsupported::BrokenGraphics{terminal:TerminalName::Konsole},"Konsole")]
+    #[case(Unsupported::Unproven{terminal:TerminalName::Foot},"--mode gfx")]
+    #[case(Unsupported::TmuxPassthroughOff, "allow-passthrough")]
+    #[case(Unsupported::TmuxNoGraphics{outer:TerminalName::Foot},"outside tmux")]
+    #[case(Unsupported::Background, "foreground")]
+    fn the_hint_explains_how_to_play(#[case] reason: Unsupported, #[case] expected: &str) {
+        let hint = reason.hint().unwrap();
+        assert!(hint.contains(expected), "{hint}");
+    }
+
+    #[rstest]
+    fn a_second_tmux_viewer_cannot_reuse_the_first_terminals_files(size: WindowSize) {
+        let mut answers = sixel_terminal(Some("tmux 3.5"));
+        let mut outer = Outer::default();
+        outer.note(Answer::Version("kitty(0.40.0)".into()));
+        for id in [OUTER_DIRECT, OUTER_SHM, OUTER_TEMP_FILE, OUTER_TRANSIENT] {
+            outer.kitty_ok.push(id);
+        }
+        answers.outer = Some(outer);
+        answers.pane.clients = Some(1);
+        let options = ProbeOptions {
+            terminals: Terminals::Any,
+            ..Default::default()
+        };
+        let describe = |a: &Answers| {
+            decide(a, &hints(&[]), options, size).map(|decision| decision.caps.to_string())
+        };
+        assert!(describe(&answers).unwrap().contains("placeholders"));
+        answers.pane.clients = Some(2);
+        let err = describe(&answers).unwrap_err();
+        assert!(err.hint().unwrap().contains("2 tmux clients"));
+        answers.pane.sixel = Some(ClientSixel::Yes);
+        assert!(describe(&answers).unwrap().contains("backend: sixel"));
+        answers.outer = None;
+        answers.pane.sixel = Some(ClientSixel::No);
+        assert!(matches!(describe(&answers), Err(Unsupported::TmuxPassthroughOff)));
+    }
+
+    #[rstest]
+    fn diagnostics_strip_control_bytes_and_report_small_windows(mut size: WindowSize) {
+        let answers = sixel_terminal(Some("iTerm2 \x1b]8;test\x07"));
+        let show = |size| decide(&answers, &hints(&[]), ProbeOptions::default(), size);
+        let report = show(size).unwrap().caps.to_string();
+        assert!(report.contains("iTerm2"));
+        assert!(!report.contains(['\x1b', '\x07']));
+        size.grid.cols = NonZeroU16::MIN;
+        let Err(reason) = show(size) else {
+            panic!("the terminal is too small")
+        };
+        assert!(reason.hint().unwrap().contains("80x24"));
+    }
 }

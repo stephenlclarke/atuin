@@ -309,4 +309,29 @@ mod tests {
         assert_eq!(serde_json::to_string(&action).unwrap(), json);
         assert_eq!(serde_json::from_str::<Action>(json).unwrap(), action);
     }
+
+    #[rstest]
+    fn keymap_actions_keep_their_spelling_in_saved_configuration() {
+        let actions = "
+            cursor-left cursor-right cursor-word-left cursor-word-right cursor-word-end \
+                       cursor-start
+            cursor-end delete-char-before delete-char-after delete-word-before delete-word-after
+            delete-to-word-boundary clear-line clear-to-start clear-to-end select-next
+            select-previous scroll-half-page-up scroll-half-page-down scroll-page-up
+            scroll-page-down scroll-to-top scroll-to-bottom scroll-to-screen-top
+            scroll-to-screen-middle scroll-to-screen-bottom accept accept-cd return-selection
+            return-cd copy delete delete-all return-original return-query exit redraw
+            cycle-filter-mode cycle-search-mode switch-context clear-context toggle-tab
+            vim-enter-normal vim-enter-insert vim-enter-insert-after vim-enter-insert-at-start
+            vim-enter-insert-at-end vim-search-insert vim-change-to-end enter-prefix-mode
+            inspect-previous inspect-next inspect-runs inspect-session inspect-stats inspect-output
+            noop return-selection-5 accept-4
+        ";
+        for name in actions.split_whitespace() {
+            let configured = serde_json::Value::String(name.to_owned());
+            let action: Action = serde_json::from_value(configured.clone()).unwrap();
+            assert_eq!(action.to_string(), name);
+            assert_eq!(serde_json::to_value(action).unwrap(), configured);
+        }
+    }
 }

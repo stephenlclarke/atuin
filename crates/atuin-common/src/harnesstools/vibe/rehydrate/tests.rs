@@ -289,3 +289,31 @@ async fn a_result_appended_after_its_call_answers_it() {
     assert_eq!(lines[2], json!({ "role": "tool", "tool_call_id": "c1", "content": "a b" }));
     assert_eq!(lines.len(), 4);
 }
+
+#[rstest]
+#[tokio::test]
+async fn sync_rechecks_the_transcript_before_appending() {
+    use crate::env::MockEnv;
+    use crate::harnesstools::sync::{AppendOptions, SessionSync, SyncError};
+    use crate::harnesstools::vibe::{Vibe, session_root};
+    let home = tempfile::tempdir().unwrap();
+    let env = MockEnv::install();
+    env.set("VIBE_HOME", home.path());
+    let session = session(vec![row("u1", Role::User, vec![text("hi")])]);
+    let id = &session.id;
+    assert!(Vibe.local_tip(id).await.unwrap().is_none());
+    let folder = rehydrate(&session_root(), &session).await.unwrap();
+    let tip = Vibe.local_tip(id).await.unwrap().unwrap();
+    assert_eq!(tip.native_path, folder);
+    assert_eq!(tip.tip_source_id.as_deref(), Some("u1"));
+    assert_eq!(tip.cwd, Some(session.cwd));
+    let options = AppendOptions::default();
+    let reply = [row("a1", Role::Assistant, vec![text("hello")])];
+    let outcome = Vibe.append(id, &tip, &reply, &options).await.unwrap();
+    assert_eq!(outcome.appended, ["a1"]);
+    assert_eq!(outcome.tip_source_id.as_deref(), Some("a1"));
+    assert!(matches!(Vibe.append(id, &tip, &reply, &options).await, Err(SyncError::Changed)));
+    let updated = Vibe.local_tip(id).await.unwrap().unwrap();
+    assert_eq!(updated.known_source_ids.len(), 2);
+    assert_eq!(updated.tip_source_id.as_deref(), Some("a1"));
+}

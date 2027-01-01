@@ -511,3 +511,37 @@ fn an_edit_patch_has_its_lines_without_their_newlines() {
     let patch = patch_of("edit", &call, &json!({}), &output).unwrap();
     assert_eq!(patch.files[0].hunks[0].lines, ["-OSPREY", "+OSPREY", "+HERON was here"]);
 }
+
+#[rstest]
+#[tokio::test]
+async fn sync_reads_the_native_tip_but_never_changes_the_store(root: tempfile::TempDir) {
+    use crate::env::MockEnv;
+    use crate::harnesstools::sync::{AppendOptions, SessionSync, SyncError};
+    use crate::harnesstools::vibe::{Vibe, session_root};
+    let env = MockEnv::install();
+    env.set("VIBE_HOME", root.path());
+    let dir = write_store(
+        &session_root(),
+        "s1",
+        &[user("u1", "hi"), reply("a1", "hello")],
+        &[],
+        &runtime("/w"),
+        &json!({}),
+    );
+    let current = std::fs::read(dir.join(CURRENT_FILE)).unwrap();
+    let base = Vibe.local_tip("s1").await.unwrap().unwrap();
+    assert_eq!(base.native_path, dir);
+    assert!(base.unswitchable.is_some());
+    assert!(base.known_source_ids.contains("u1"));
+    assert_eq!(base.tip_source_id.as_deref(), Some("a1"));
+    let options = AppendOptions::default();
+    assert!(matches!(
+        Vibe.append("s1", &base, &[], &options).await,
+        Err(SyncError::Unsupported(_))
+    ));
+    assert!(matches!(
+        Vibe.replace("s1", &base, &[], &options, root.path()).await,
+        Err(SyncError::Unsupported(_))
+    ));
+    assert_eq!(std::fs::read(dir.join(CURRENT_FILE)).unwrap(), current);
+}

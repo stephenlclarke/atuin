@@ -613,4 +613,66 @@ mod tests {
     ) {
         assert_eq!(parse(reads, gap), expected);
     }
+
+    #[rstest]
+    fn keys_and_terminal_replies_survive_every_read_boundary() {
+        let stream=b"\x1b[A\x1bOB\x1b[C\x1bOD\r\x7f\t\x03\x1c\x1b[I\x1b[O\x1b[>84;1;2c\x1b[6;20;10t\x1b[4;800;1200t\x1b[48;40;120;800;1200t\x1bP>|tmux 3.5\x1b\\\x1b]1337;ReportCellSize=12.5;6;2\x07\x1b_Gi=19,p=3;ENOENT: missing\x1b\\";
+        let events = parse(&[stream], Duration::ZERO);
+        assert_eq!(events.len(), 18);
+        for cut in 0..stream.len() {
+            assert_eq!(
+                parse(&[&stream[..cut], &stream[cut..]], Duration::ZERO),
+                events,
+                "split at {cut}"
+            );
+        }
+        let keys = [
+            Key::Up,
+            Key::Down,
+            Key::Right,
+            Key::Left,
+            Key::Enter,
+            Key::Backspace,
+            Key::Char('\t'),
+            Key::Ctrl(b'c'),
+            Key::Ctrl(b'\\'),
+        ];
+        for (event, key) in events.iter().zip(keys) {
+            assert_eq!(*event, Parsed::Key(key));
+        }
+        assert_eq!(
+            events[12],
+            Parsed::Answer(Answer::CellSize {
+                width: 10,
+                height: 20
+            })
+        );
+        assert_eq!(events[15], Parsed::Answer(Answer::Version("tmux 3.5".into())));
+        assert_eq!(
+            events[16],
+            Parsed::Answer(Answer::ITermCellSize {
+                width: 6.0,
+                height: 12.5,
+                scale: 2.0
+            })
+        );
+        let Parsed::Answer(Answer::Kitty(response)) = &events[17] else {
+            panic!("missing kitty error")
+        };
+        assert_eq!(response.placement, Some(3));
+        let error = response.reply.as_ref().unwrap_err();
+        assert_eq!(error.code, "ENOENT");
+        assert_eq!(error.message, "missing");
+    }
+
+    #[rstest]
+    #[case(b"\x1b[48;0;80;99;99t")]
+    #[case(b"\x1b[6;70000;1t")]
+    #[case(b"\x1b[?2026;300$y")]
+    #[case(b"\x1b_Gp=2;OK\x1b\\")]
+    #[case(b"\x1b]1337;ReportCellSize=oops\x07")]
+    #[case(b"\x1b[200~q\x1b[A\x1b[201~")]
+    fn invalid_replies_and_pasted_keys_do_not_reach_the_player(#[case] data: &[u8]) {
+        assert_eq!(parse(&[data, b"q"], Duration::ZERO), [Parsed::Key(Key::Char('q'))]);
+    }
 }

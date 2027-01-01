@@ -4217,4 +4217,80 @@ mod tests {
             "Tab configured as return-query should return InputAction::ReturnQuery"
         );
     }
+
+    #[rstest]
+    #[case("delete-char-after", "one wo")]
+    #[case("clear-to-end", "one ")]
+    #[case("clear-to-start", "two")]
+    #[case("delete-word-before", "two")]
+    #[case("delete-word-after", "one ")]
+    #[case("delete-to-word-boundary", "two")]
+    fn edit_at_a_word_boundary(
+        #[case] name: &str,
+        #[case] expected: &str,
+        mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        use crate::command::client::search::keybindings::Action;
+        for c in "one two".chars() {
+            state.search.input.insert(c);
+        }
+        let _ = state.execute_action(&Action::CursorWordLeft, &settings);
+        assert_eq!(state.search.input.position(), 4);
+        let action = Action::from_str(name).unwrap();
+        assert!(matches!(state.execute_action(&action, &settings), InputAction::Continue));
+        assert_eq!(state.search.input.as_str(), expected);
+    }
+
+    #[rstest]
+    #[case("vim-enter-insert", 1, "abc")]
+    #[case("vim-enter-insert-after", 2, "abc")]
+    #[case("vim-enter-insert-at-end", 3, "abc")]
+    #[case("vim-enter-insert-at-start", 0, "abc")]
+    #[case("vim-change-to-end", 1, "a")]
+    fn vim_insert_positions(
+        #[case] name: &str,
+        #[case] pos: usize,
+        #[case] expected: &str,
+        mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        use crate::command::client::search::keybindings::Action;
+        for c in "abc".chars() {
+            state.search.input.insert(c);
+        }
+        for action in [
+            Action::VimEnterNormal,
+            Action::CursorStart,
+            Action::CursorRight,
+            Action::from_str(name).unwrap(),
+        ] {
+            let _ = state.execute_action(&action, &settings);
+        }
+        assert_eq!(state.keymap_mode, KeymapMode::VimInsert);
+        assert_eq!(state.search.input.position(), pos);
+        assert_eq!(state.search.input.as_str(), expected);
+    }
+
+    #[rstest]
+    fn screen_navigation_stays_inside_an_empty_list(
+        #[with(KeymapMode::Emacs, 0, 0)] mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        use crate::command::client::search::keybindings::Action;
+        for action in [
+            Action::ScrollToTop,
+            Action::ScrollToBottom,
+            Action::ScrollToScreenTop,
+            Action::ScrollToScreenMiddle,
+            Action::ScrollToScreenBottom,
+            Action::ScrollPageUp,
+            Action::ScrollPageDown,
+            Action::ScrollHalfPageUp,
+            Action::ScrollHalfPageDown,
+        ] {
+            let _ = state.execute_action(&action, &settings);
+            assert_eq!(state.results_state.selected(), 0, "{action}");
+        }
+    }
 }
