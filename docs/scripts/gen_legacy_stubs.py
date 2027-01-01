@@ -16,6 +16,7 @@ Usage:
 """
 
 import argparse
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -65,6 +66,9 @@ def _redirect_maps(config: Mapping[str, object]) -> Mapping[str, str]:
 
 
 def _stub(old_md: str, new_md: str) -> tuple[str, str]:
+    for page in (old_md, new_md):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*\.md", page):
+            raise ValueError(f"Invalid redirect page: {page}")
     target = f"/latest/{_md_to_url(new_md)}"
     return f"{_md_to_url(old_md)}index.html", _STUB.format(target=target)
 
@@ -85,8 +89,11 @@ def main(argv: list[str] | None = None) -> int:
         if old.startswith("cli/")
     ]
 
+    root = args.out_dir.resolve()
     for rel_path, html in stubs:
-        path = args.out_dir / rel_path
+        path = root / rel_path
+        if path.resolve() != path:
+            raise ValueError(f"Redirect crosses a symbolic link: {rel_path}")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(html)
 
