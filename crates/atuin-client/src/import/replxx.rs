@@ -86,11 +86,13 @@ fn try_parse_line_as_timestamp(line: &str) -> Option<Timestamp> {
 
 #[cfg(test)]
 mod test {
+    use rstest::rstest;
 
     use super::Replxx;
     use crate::import::Importer;
     use crate::import::tests::TestLoader;
 
+    #[rstest]
     #[tokio::test]
     async fn parse_complex() {
         let bytes = r"### 2024-02-10 22:16:28.302
@@ -134,6 +136,7 @@ CREATE TABLE test( stamp DateTime('UTC'))ENGINE = MergeTreePARTITION BY toDat
         );
     }
 
+    #[rstest]
     #[tokio::test]
     async fn skips_invalid_utf8_line() {
         let mut bytes = b"### 2024-02-10 22:16:28.302\nselect 1\n".to_vec();

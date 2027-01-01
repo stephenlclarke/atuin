@@ -164,6 +164,7 @@ mod tests {
         assert_eq!(hist_dir, PathBuf::from("/home/user/xonsh_data/history_json"));
     }
 
+    #[rstest]
     #[tokio::test]
     async fn out_of_range_timestamp_falls_back_to_epoch() {
         let xonsh = Xonsh {
@@ -187,6 +188,7 @@ mod tests {
         assert_eq!(loader.buf[0].command, "echo hello");
     }
 
+    #[rstest]
     #[tokio::test]
     async fn test_import() {
         let dir = PathBuf::from("tests/data/xonsh");

@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(cmd.query, expected);
     }
 
-    #[test]
+    #[rstest]
     fn search_filter_modes_cli_flag() {
         let cmd =
             Cmd::try_parse_from(["search", "--filter-modes", "session,directory,global"]).unwrap();
