@@ -10,10 +10,16 @@ use atuin_client::settings::output::CommandFilter;
 use atuin_common::harnesstools::access::Access;
 use atuin_common::harnesstools::session::ToolUse;
 use atuin_common::secrets::files::SensitiveFiles;
-use atuin_common::secrets::{self, REDACT_BUDGET, Redactor};
+use atuin_common::secrets::{self, BuiltinSecrets, Redactor};
 use regex::RegexSet;
 
 use super::tools;
+
+/// The longest text, in bytes, that capture redacts, and so the longest it keeps whole.
+///
+/// Redaction takes time proportional to the text. Text made to be slow to redact takes a few
+/// seconds at this length on a fast machine, and ordinary text about a tenth of a second.
+pub(super) const REDACT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// What a call is kept with, from the most kept to the least.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,7 +59,7 @@ impl Default for CapturePolicy {
             command_filter: CommandFilter::default(),
             files: SensitiveFiles::default(),
             redactor: Redactor::default(),
-            users: Redactor::new(Vec::new(), false),
+            users: Redactor::new(Vec::new(), BuiltinSecrets::Off),
         }
     }
 }
@@ -67,13 +73,13 @@ impl CapturePolicy {
             secrets_filter: settings.secrets_filter,
             command_filter: settings.output.command_filter().clone(),
             files: settings.security.sensitive_files(&settings.key_path),
-            redactor: settings.security.redactor(true),
-            users: settings.security.redactor(false),
+            redactor: settings.security.redactor(BuiltinSecrets::On),
+            users: settings.security.redactor(BuiltinSecrets::Off),
         }
     }
 
     /// Whether history ignores what runs in `cwd`: then none of a session's calls there are kept.
-    pub(super) fn ignores_dir(&self, cwd: &Path) -> bool {
+    pub(crate) fn ignores_dir(&self, cwd: &Path) -> bool {
         self.cwd_filter.is_match(&cwd.to_string_lossy())
     }
 
@@ -125,29 +131,29 @@ impl CapturePolicy {
     }
 
     /// Whether `path`, as a call made in `cwd` names it, is a file whose contents are credentials.
-    pub(super) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
+    pub(crate) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
         self.files.matches(path, cwd)
     }
 
     #[cfg(test)]
     pub(super) fn with_redact_patterns(patterns: Vec<regex::Regex>) -> Self {
         Self {
-            redactor: Redactor::new(patterns.clone(), true),
-            users: Redactor::new(patterns, false),
+            redactor: Redactor::new(patterns.clone(), BuiltinSecrets::On),
+            users: Redactor::new(patterns, BuiltinSecrets::Off),
             ..Self::default()
         }
     }
 
-    /// `text` redacted, or `None` when that takes too long (see [`REDACT_BUDGET`]): then it is
-    /// better not kept.
-    pub(super) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
-        self.redactor.redact_within(text, REDACT_BUDGET)
+    /// `text` redacted, or `None` when it is longer than [`REDACT_LIMIT`]: then it is better not
+    /// kept.
+    pub(crate) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
+        self.redactor.redact_up_to(text, REDACT_LIMIT)
     }
 
     /// [`Self::redact`] with the user's own patterns alone, which, unlike the built-in ones, can
     /// match across lines, any length.
     pub(super) fn redact_users<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
-        self.users.redact_within(text, REDACT_BUDGET)
+        self.users.redact_up_to(text, REDACT_LIMIT)
     }
 }
 
@@ -174,7 +180,7 @@ pub(super) mod tests {
                 Some(PathBuf::from("/home/me")),
             ),
             redactor: Redactor::default(),
-            users: Redactor::new(Vec::new(), false),
+            users: Redactor::new(Vec::new(), BuiltinSecrets::Off),
         }
     }
 

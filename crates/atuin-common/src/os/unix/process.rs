@@ -2,11 +2,14 @@
 
 use std::ffi::OsString;
 use std::ops::ControlFlow;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{self, Pid, Signal};
+
+use crate::panic::OnPanicAbort;
 
 mod close_fds;
 
@@ -15,34 +18,65 @@ pub trait CommandExt {
     /// Make the child process not inherit any file descriptors except the standard streams, like
     /// Python's `close_fds`.
     fn close_fds(&mut self) -> &mut Self;
+
+    fn current_exe() -> std::io::Result<Self>
+    where
+        Self: Sized;
 }
 
 impl CommandExt for std::process::Command {
     fn close_fds(&mut self) -> &mut Self {
         close_fds::close_fds(self)
     }
+
+    fn current_exe() -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt as _;
+
+        const SELF_EXE: &str = "/proc/self/exe";
+
+        let exe = crate::os::process::current_exe()?;
+        if !std::fs::exists(SELF_EXE).unwrap_or(false) {
+            return Ok(Self::new(exe));
+        }
+
+        let mut command = Self::new(SELF_EXE);
+        // The process tree shows the child as `atuin`.
+        command.arg0(exe);
+        Ok(command)
+    }
 }
 
-/// Kills a process group with `SIGKILL` when dropped, unless [`Self::disarm`] is called first.
+/// Kills a process group with `SIGKILL` when dropped or when a panic aborts this process, unless
+/// [`Self::disarm`] is called first.
 #[must_use = "the group is killed as soon as the guard is dropped"]
 #[derive(Debug)]
-pub struct KillGroupOnDrop(Option<Pid>);
+pub struct KillGroupOnDrop {
+    group: Option<Pid>,
+    _on_abort: OnPanicAbort,
+}
 
 impl KillGroupOnDrop {
-    pub const fn new(group: Pid) -> Self {
-        Self(Some(group))
+    pub fn new(group: Pid) -> Self {
+        Self {
+            group: Some(group),
+            _on_abort: OnPanicAbort::new(Box::new(move || Self::kill(group))),
+        }
     }
 
     /// Consume the guard without killing the process group.
     pub fn disarm(mut self) {
-        self.0 = None;
+        self.group = None;
+    }
+
+    fn kill(group: Pid) {
+        let _ = process::kill_process_group(group, Signal::KILL);
     }
 }
 
 impl Drop for KillGroupOnDrop {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = process::kill_process_group(group, Signal::KILL);
+        if let Some(group) = self.group {
+            Self::kill(group);
         }
     }
 }
@@ -108,10 +142,21 @@ pub fn is_alive(pid: Pid) -> bool {
     !matches!(process::test_kill_process(pid), Err(Errno::SRCH))
 }
 
+/// Convenience function for [converting] a [`u32`] PID into a [`Pid`] and checking if it's [alive].
+///
+/// If the [`u32`] doesn't fit in a [`Pid`], this function returns false.
+///
+/// [converting]: pid_from_u32
+/// [alive]: is_alive
+#[must_use]
+pub fn is_alive_u32(pid: u32) -> bool {
+    pid_from_u32(pid).is_some_and(is_alive)
+}
+
 /// Get when the process was started in seconds.
 pub fn process_start_time(pid: Pid) -> Option<u64> {
     let pid = sysinfo::Pid::from_u32(pid.as_raw_nonzero().get().unsigned_abs());
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true) > 0 {
         system.process(pid).map(sysinfo::Process::start_time)
     } else {
@@ -125,10 +170,20 @@ pub fn cwd(pid: Pid) -> Option<PathBuf> {
     let pid = u32::try_from(pid.as_raw_pid()).ok()?;
 
     if cfg!(target_os = "linux") {
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-    } else {
-        cwd_generic(pid)
+        return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
     }
+
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new().ok()?;
+    if system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
+    ) == 0
+    {
+        return None;
+    }
+    system.process(pid)?.cwd().map(Into::into)
 }
 
 /// Get the file name of the executable a process is running.
@@ -137,7 +192,7 @@ pub fn cwd(pid: Pid) -> Option<PathBuf> {
 #[must_use]
 pub fn name(pid: Pid) -> Option<OsString> {
     let pid = sysinfo::Pid::from_u32(u32::try_from(pid.as_raw_pid()).ok()?);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
@@ -149,21 +204,42 @@ pub fn name(pid: Pid) -> Option<OsString> {
     Some(system.process(pid)?.name().to_owned())
 }
 
-/// Implementation of [`cwd`] that works on all Unix-like systems.
+/// Get the path of the executable that a process is running.
 ///
-/// Linux has a specific, more efficient implementation.
-fn cwd_generic(pid: u32) -> Option<PathBuf> {
+/// On Linux, the ` (deleted)` suffix that `/proc/<pid>/exe` appends for a deleted or replaced
+/// executable is stripped.
+#[must_use]
+pub fn exe(pid: Pid) -> Option<PathBuf> {
+    let pid = u32::try_from(pid.as_raw_pid()).ok()?;
+
+    if cfg!(target_os = "linux") {
+        const DELETED: &[u8] = b" (deleted)";
+
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let mut path = path.into_os_string().into_vec();
+        if path.ends_with(DELETED) {
+            path.truncate(path.len() - DELETED.len());
+        }
+        return Some(OsString::from_vec(path).into());
+    }
+
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
-        sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
     ) == 0
     {
         return None;
     }
-    system.process(pid)?.cwd().map(Into::into)
+    system.process(pid)?.exe().map(Into::into)
+}
+
+/// Get the path of the executable that the parent of this process is running.
+#[must_use]
+pub fn parent_exe() -> Option<PathBuf> {
+    process::getppid().and_then(exe)
 }
 
 #[cfg(test)]
@@ -216,22 +292,6 @@ mod tests {
         assert_eq!(found.as_deref(), Some(expected.as_path()));
     }
 
-    #[rstest]
-    fn the_generic_lookup_reads_the_working_directory_too() {
-        // Linux takes the /proc route, so without this the portable route would go untested
-        // until it reached a platform that has no choice but to use it.
-        let dir = tempfile::tempdir().unwrap();
-        let expected = AbsPathBuf::canonicalize(dir.path()).unwrap();
-        let (mut child, _) = sleeper(dir.path());
-        let pid = child.id();
-
-        let found = settles_on(expected.as_path(), || cwd_generic(pid));
-
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert_eq!(found.as_deref(), Some(expected.as_path()));
-    }
-
     /// A `sleep` running under another name, killed when dropped.
     struct RenamedSleep(Child);
 
@@ -257,6 +317,16 @@ mod tests {
     }
 
     #[rstest]
+    fn a_process_that_has_gone_has_no_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, pid) = sleeper(dir.path());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(exe(pid), None);
+    }
+
+    #[rstest]
     fn a_process_that_has_gone_has_no_working_directory() {
         let dir = tempfile::tempdir().unwrap();
         let (mut child, pid) = sleeper(dir.path());
@@ -274,5 +344,30 @@ mod tests {
     #[case::minus_one_if_wrapped(u32::MAX, None)]
     fn test_pid_from_u32(#[case] pid: u32, #[case] expected: Option<i32>) {
         assert_eq!(pid_from_u32(pid).map(Pid::as_raw_pid), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    fn reads_the_path_of_a_deleted_executable() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::path::Path;
+
+        // The system's temporary directory can be mounted `noexec`, as in CI.
+        let exe_dir = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe_dir.parent().unwrap()).unwrap();
+        let program = AbsPathBuf::canonicalize(dir.path()).unwrap();
+        let program = program.as_path().join(std::ffi::OsStr::from_bytes(b"a (deleted) \xff"));
+        let sleep = crate::executable::resolve_in_path(Path::new("sleep")).unwrap();
+        std::fs::copy(sleep, &program).unwrap();
+
+        // A `sleep` that is part of a larger program needs its name.
+        let child = Command::new(&program).arg0("sleep").arg("30").spawn().unwrap();
+        let child = RenamedSleep(child);
+        std::fs::remove_file(&program).unwrap();
+
+        let pid = pid_from_u32(child.0.id()).unwrap();
+        let found = settles_on(program.as_path(), || exe(pid));
+        assert_eq!(found.as_deref(), Some(program.as_path()));
     }
 }

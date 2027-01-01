@@ -68,6 +68,13 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - Migrations live alongside each crate. Never modify existing migrations, only add new ones.
   - Exception: the AI session sidecar's migrations (`atuin-client/src/ai_session/migrations`) were squashed into one `0001_init.sql` before release, and the sidecar file was renamed (`ai_harness_sessions.db` → `ai_session_sidecar.db`) so no old sidecar meets the new history. It is now `threads.db`; the daemon renames `ai_session_sidecar.db` on start. Don't add back compatibility with the old migrations; from here on, add new ones as usual.
 
+## UI changes
+
+A pull request that changes what a user sees must include screenshots in its description. This
+applies to the TUI and to anything a command prints. Show the screen before the change and after
+it. GitHub has no API to add an image to a description, so an agent that can't attach the
+screenshots gives the files to the person to drag in.
+
 ## Hot paths
 
 `history start`, `history end`, and `init` skip database initialization for latency. Don't add DB calls to these without good reason.
@@ -77,14 +84,15 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - Crate placement: anything client-facing -- domain types users' code touches and the stores over
   them -- lives in `atuin-client`. `atuin-common` is for low-level, cross-crate utilities only; do
   not put client-facing domain types there.
-- Rust 2024 edition, toolchain 1.98.0.
+- Rust 2024 edition, toolchain 1.101.0.
 - Errors: `eyre::Result` in binaries, `thiserror` for typed errors in libraries.
 - Derive boilerplate: `derive_more` (workspace dep) for `Display`, `From`, `Into`, `AsRef`, `Deref`, `Debug` on newtypes and simple enums. Prefer `derive_more` over manual `impl` when the formatting/conversion is a straight delegation. Use `thiserror` (not `derive_more`) for error types. Use `#[as_ref(str)]` on string newtypes for `AsRef<str>`.
 - Async: tokio. Client uses `current_thread`; server uses `multi_thread`.
 - `#![deny(unsafe_code)]` on client/common, `#![forbid(unsafe_code)]` on server.
-- Clippy: `pedantic` + `nursery` on main crate. CI enforces `-D warnings`, on both the default targets and `--tests`.
+- Clippy: `pedantic` + `nursery` on main crate. CI enforces `-D warnings`, on the default targets,
+  `--tests` and `--benches`.
 - Rustdoc: CI runs `cargo doc --document-private-items --no-deps --workspace` with `RUSTDOCFLAGS=-D warnings`. Broken intra-doc links fail the build.
-- Format: `cargo +nightly fmt`. `.rustfmt.toml` uses nightly-only options, so formatting requires the nightly toolchain even though the project builds on stable 1.97.0.
+- Format: `cargo +nightly fmt`. `.rustfmt.toml` uses nightly-only options, so formatting requires the nightly toolchain even though the project builds on stable 1.101.0.
 - IDs: UUIDv7 (time-ordered), newtype wrappers (`HistoryId`, `RecordId`, `HostId`).
 - Paths: when the original owned `PathBuf` isn't needed afterwards, use
   `atuin_common::path::PathBufExt::joined` (import `PathBufExt as _`) instead of `.join()`. This
@@ -94,9 +102,14 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - Serialization: MessagePack for encrypted payloads, JSON for API, TOML for config.
 - Storage traits: `Database` (client), `Store` (record store), `Database` (server) -- all `async_trait`.
 - History builders: `HistoryImported`, `HistoryCaptured`, `HistoryFromDb` with compile-time field validation.
-- Feature flags: `client`, `sync`, `daemon`, `check-update`.
+- Feature flags: `client`, `sync`, `daemon`, `check-update`, `desktop-capture` (builds the
+  `atuin-desktop-capture` helper as a second binary of `atuin`).
 - Use `#[cfg()]` only for code that actually needs conditional compilation; prefer `if cfg!()` otherwise.
 - Use `let _ = ...` rather than `_ = ...` except where an expression, rather than a statement, is needed.
+- Actions lockfile: `.github/workflows/actions.lock` pins the commit of every action that the
+  workflows use. After you change a `uses:` line, run `gh actions-lock --no-narrow` and commit
+  the lockfile with the change. Without `--no-narrow`, the extension rewrites a new ref such as
+  `@v7` to a full version tag. dist generates `release.yml`, so `dist plan` fails on that edit.
 
 ## Writing style (comments, commit messages, prose)
 
@@ -153,13 +166,31 @@ Comments:
 - Use `":memory:"` SQLite for unit tests needing a database.
 - Runner: `cargo nextest`.
 
+## Benchmarks
+
+- Criterion, in each crate's `benches/`. Buildkite runs them through CodSpeed, which comments on the
+  PR.
+- Keep the inputs deterministic: use fixed seeds and timestamps.
+  `atuin_common::test_utils::corpus` generates shell commands.
+- Add each new benchmark to the build command of the Benchmarks step in `.buildkite/pipeline.yml`.
+- Put the full name in the benchmark ID, because CodSpeed leaves out the name of a Criterion group.
+  Start with the crate and the feature. For example, `daemon_search/10000_lines/global/git`.
+- CodSpeed simulates the CPU and leaves out system calls. Benchmark only CPU-bound code there, and
+  keep it to one thread.
+- Compare a change with a saved baseline:
+
+  ```sh
+  cargo bench -p atuin-daemon --bench search -- --save-baseline before
+  cargo bench -p atuin-daemon --bench search -- --baseline before
+  ```
+
 ## Build and check
 
 ```sh
 cargo build
 cargo test
 cargo clippy -- -D warnings
-cargo clippy --tests -- -D warnings
+cargo clippy --tests --benches -- -D warnings
 cargo +nightly fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --document-private-items --no-deps --workspace
 ```

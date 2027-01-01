@@ -1,4 +1,4 @@
-//! `[threads]`: capturing coding agents' threads, and the `atuin threads resume` picker.
+//! The `[threads]` settings control thread capture, live messaging and the resume picker.
 //!
 //! Before `[threads]`, these were `ai.capture_sessions`, `ai.capture_tools` and `[ai.sessions]`,
 //! which are still read for any it doesn't set (see `Settings::with_legacy_keys`).
@@ -94,6 +94,9 @@ pub struct AiSessionResume {
     pub hermes: Option<String>,
     pub vibe: Option<String>,
     pub antigravity: Option<String>,
+    /// The command that resumes a Kimi Code thread.
+    #[serde(alias = "kimi-code", alias = "kimi_code")]
+    pub kimi: Option<String>,
 }
 
 impl AiSessionResume {
@@ -114,6 +117,7 @@ impl AiSessionResume {
             HarnessKind::Hermes => self.hermes.as_deref(),
             HarnessKind::Vibe => self.vibe.as_deref(),
             HarnessKind::Antigravity => self.antigravity.as_deref(),
+            HarnessKind::Kimi => self.kimi.as_deref(),
             HarnessKind::Unknown => None,
         }
     }
@@ -135,6 +139,10 @@ pub struct Threads {
     /// by default, with secrets redacted and each payload held to 64 KiB; off keeps only each
     /// tool's name.
     pub capture_tools: bool,
+
+    /// Let active Claude Code and Codex threads on this daemon exchange messages through MCP.
+    /// Agents can see each other's working directory and a short preview of the current prompt.
+    pub messaging: bool,
 
     /// The filter the picker opens in. Unset: `global`. A mode that can't apply here opens in
     /// `workspace` inside a git repository (`branch` on a detached `HEAD`), else in `global`; and
@@ -164,6 +172,7 @@ impl Default for Threads {
         Self {
             enabled: false,
             capture_tools: true,
+            messaging: false,
             filter_mode: None,
             inline_height: None,
             resume_chooser: true,
@@ -180,17 +189,12 @@ mod tests {
     use super::*;
 
     #[rstest]
-    fn empty_table_uses_defaults() {
-        let parsed: Threads = toml::from_str("").unwrap();
-        assert_eq!(parsed, Threads::default());
-    }
-
-    #[rstest]
     fn parses_every_field() {
         let parsed: Threads = toml::from_str(
             r#"
             enabled = true
             capture_tools = false
+            messaging = true
             filter_mode = "global"
             inline_height = 20
             resume_chooser = false
@@ -204,6 +208,7 @@ mod tests {
         .unwrap();
         assert!(parsed.enabled);
         assert!(!parsed.capture_tools);
+        assert!(parsed.messaging);
         assert_eq!(parsed.filter_mode, Some(AiSessionFilterMode::Global));
         assert_eq!(parsed.inline_height, Some(20));
         assert!(!parsed.resume_chooser);

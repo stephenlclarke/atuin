@@ -182,6 +182,11 @@ in
     pkgs.zsh
     pkgs.fish
     pkgs.blesh
+  ]
+  # The X server and clipboard tool that the clipboard e2e tests drive.
+  ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+    pkgs.xvfb
+    pkgs.xclip
   ];
 
   env = {
@@ -263,7 +268,7 @@ in
     '';
     ci-clippy = ciScript ''
       export OPENSSL_NO_VENDOR=1
-      section ":paperclip: clippy (all features; lib, bins, tests)" cargo clippy --all-features --lib --bins --tests -- -D warnings
+      section ":paperclip: clippy (all features; lib, bins, tests, benches)" cargo clippy --all-features --lib --bins --tests --benches -- -D warnings
     '';
     ci-test = ciScript ''
       # Extra arguments go to nextest: `ci-test -p atuin-common`.

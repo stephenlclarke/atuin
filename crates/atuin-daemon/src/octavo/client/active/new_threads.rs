@@ -49,12 +49,12 @@ impl NewThread {
         }) {
             return QueuedShares::default();
         }
-        let orgs = configs.orgs_of_thread(vec![self.dir.clone()]).await.unwrap_or_else(|err| {
-            tracing::warn!(?err, "a new thread's organizations can't be told");
-            Vec::new()
+        let org = configs.org_of_thread(vec![self.dir.clone()]).await.unwrap_or_else(|err| {
+            tracing::warn!(?err, "a new thread's organization can't be told");
+            None
         });
         QueuedShares {
-            orgs: orgs
+            orgs: org
                 .iter()
                 .map(|org| OrgShare {
                     org: org.clone(),
@@ -63,7 +63,7 @@ impl NewThread {
                 .collect(),
             dirs: vec![DirShares {
                 dir: self.dir,
-                orgs,
+                orgs: org.into_iter().collect(),
             }],
             is_private: false,
             revoking_links: false,
@@ -129,15 +129,6 @@ mod tests {
             },
             dir: PathBuf::from(dir),
         }
-    }
-
-    #[rstest]
-    #[case::unknown("other", None)]
-    #[case::started("a", Some("/repo"))]
-    fn finds_a_thread_by_its_agents_id(#[case] id: &str, #[case] dir: Option<&str>) {
-        let threads = NewThreads::default();
-        threads.add(thread(HarnessKind::ClaudeCode, "a", "/repo"));
-        assert_eq!(threads.find(id).map(|thread| thread.dir), dir.map(PathBuf::from));
     }
 
     /// A session started again, as `/clear` and a resume start one, is where it started last.

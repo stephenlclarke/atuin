@@ -1,10 +1,13 @@
 use std::num::NonZeroUsize;
 
 use futures::TryStreamExt as _;
-use rstest::rstest;
+use rstest::{fixture, rstest};
 use serde_json::json;
 
 use super::*;
+use crate::env::MockEnv;
+use crate::harnesstools::Harness as _;
+use crate::harnesstools::sync::{Liveness, SessionSync as _};
 
 const ID: &str = "c5efc5c4-6406-4ebd-9d32-2f4e90314063";
 
@@ -35,10 +38,15 @@ fn output(step: u64, text: &str) -> Value {
 /// transcript.
 fn conversation(lines: &[Value]) -> (tempfile::TempDir, PathBuf) {
     let app = tempfile::tempdir().unwrap();
-    let path = transcript_path(&app.path().join("brain"), ID);
+    let path = write_transcript(app.path(), ID, lines);
+    (app, path)
+}
+
+fn write_transcript(app: &Path, id: &str, lines: &[Value]) -> PathBuf {
+    let path = transcript_path(&app.join("brain"), id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, jsonl(lines)).unwrap();
-    (app, path)
+    path
 }
 
 fn jsonl(lines: &[Value]) -> String {
@@ -197,25 +205,13 @@ async fn a_subagent_names_its_parent_and_the_conversation_its_title() {
     let workspace = app.path().join("project");
     let workspaces =
         serde_json::to_string(&[url::Url::from_file_path(&workspace).unwrap().as_str()]).unwrap();
-    let db = app.path().join("conversation_summaries.db");
-    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
-    crate::db::query::<Sqlite>(
-        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
-         text, parent_conversation_id text)",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    crate::db::query::<Sqlite>(
-        "INSERT INTO conversation_summaries VALUES (?1, 'Edit File', ?2, 'parent-1')",
-    )
-    .bind(ID)
-    .bind(&workspaces)
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    conn.close().await.unwrap();
+    write_summary(app.path(), SummaryRow {
+        title: "Edit File",
+        workspaces: &workspaces,
+        parent: "parent-1",
+        raw_summary: None,
+    })
+    .await;
 
     let rows = read(&path).await;
 
@@ -224,6 +220,125 @@ async fn a_subagent_names_its_parent_and_the_conversation_its_title() {
     assert_eq!(rows[0].parent_kind(), Some(ParentKind::Subagent));
     let title = rows.last().unwrap().title().unwrap();
     assert_eq!(title.text.as_deref(), Some("Edit File"));
+}
+
+/// A conversation's row in `conversation_summaries.db`.
+struct SummaryRow<'a> {
+    title: &'a str,
+    workspaces: &'a str,
+    parent: &'a str,
+    raw_summary: Option<Vec<u8>>,
+}
+
+/// Write conversation `ID`'s row into `conversation_summaries.db` under the app data directory
+/// `app`.
+async fn write_summary(app: &Path, row: SummaryRow<'_>) {
+    let db = app.join("conversation_summaries.db");
+    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
+    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+    crate::db::query::<Sqlite>(
+        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
+         text, parent_conversation_id text, raw_summary blob)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    crate::db::query::<Sqlite>("INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)")
+        .bind(ID)
+        .bind(row.title)
+        .bind(row.workspaces)
+        .bind(row.parent)
+        .bind(row.raw_summary)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
+
+/// Field `tag` of a protobuf message, holding `bytes`.
+fn pb_field(tag: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut field = Vec::new();
+    prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, &mut field);
+    prost::encoding::encode_varint(u64::try_from(bytes.len()).unwrap(), &mut field);
+    field.extend_from_slice(bytes);
+    field
+}
+
+/// A `raw_summary` shaped like agy's: field 17 is the trajectory metadata, whose field 6 names the
+/// root conversation and whose field 12 holds the call that started a subagent. Other fields come
+/// before and between the ones read.
+fn raw_summary(root: &str, spawner: Option<&str>) -> Vec<u8> {
+    let mut trajectory = [
+        pb_field(4, &pb_field(1, b"self")),
+        pb_field(6, root.as_bytes()),
+        b"\xc8\x01\x02".to_vec(),
+    ]
+    .concat();
+    if let Some(spawner) = spawner {
+        let invocation = [
+            pb_field(1, spawner.as_bytes()),
+            b"\x10\x1b".to_vec(),
+            pb_field(3, &[pb_field(1, b"call_1"), pb_field(2, b"run_workflow")].concat()),
+            pb_field(4, b"Batch 1"),
+        ]
+        .concat();
+        trajectory.extend(pb_field(12, &[pb_field(1, &invocation), b"\x18\x01".to_vec()].concat()));
+    }
+    [pb_field(1, b"id"), b"\x10\x05".to_vec(), pb_field(17, &trajectory)].concat()
+}
+
+/// A subagent that a `run_workflow` script started leaves `parent_conversation_id` empty, and its
+/// `raw_summary` names the conversation that made the call. The root conversation that the summary
+/// also names is the parent only for a subagent one level down. A fork's own reference outranks a
+/// spawn in its summary, which may be the spawn of the conversation that it was forked from.
+#[rstest]
+#[case::subagent("parent-1", Some("parent-1"), None, Some(("parent-1", ParentKind::Subagent)))]
+#[case::nested_subagent("root-1", Some("parent-1"), None, Some(("parent-1", ParentKind::Subagent)))]
+#[case::top_level(ID, None, None, None)]
+#[case::spawned_by_itself(ID, Some(ID), None, None)]
+#[case::fork_of_a_subagent(
+    "parent-1",
+    Some("parent-1"),
+    Some("original-1"),
+    Some(("original-1", ParentKind::Fork))
+)]
+#[tokio::test]
+async fn a_workflow_subagent_names_its_parent_in_the_raw_summary(
+    #[case] root: &str,
+    #[case] spawner: Option<&str>,
+    #[case] forked_from: Option<&str>,
+    #[case] expected: Option<(&str, ParentKind)>,
+) {
+    let (app, path) = conversation(&[prompt(0, "first")]);
+    write_summary(app.path(), SummaryRow {
+        title: "Batch 1",
+        workspaces: "[]",
+        parent: "",
+        raw_summary: Some(raw_summary(root, spawner)),
+    })
+    .await;
+    if let Some(original) = forked_from {
+        let db = app.path().join("conversations").joined(format!("{ID}.db"));
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        crate::db::query::<Sqlite>("CREATE TABLE parent_references (idx integer, data blob)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        crate::db::query::<Sqlite>("INSERT INTO parent_references VALUES (0, ?1)")
+            .bind(pb_field(6, original.as_bytes()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    let rows = read(&path).await;
+
+    let parent = rows[0].parent_session().zip(rows[0].parent_kind());
+    let expected = expected.map(|(id, kind)| (SessionId::from(id.to_owned()), kind));
+    assert_eq!(parent, expected);
 }
 
 /// A fork's `parent_references` name its own conversation (from a rewind) and, last, the one it
@@ -270,6 +385,95 @@ fn scan_discovers_sidecar_only_conversations() {
     assert_eq!(found, [SessionId::from(ID.to_owned())]);
 }
 
+#[fixture]
+fn home() -> (tempfile::TempDir, MockEnv) {
+    let dir = tempfile::tempdir().unwrap();
+    let env = MockEnv::install();
+    env.set("HOME", dir.path());
+    (dir, env)
+}
+
+#[rstest]
+#[case::cli("antigravity-cli")]
+#[case::desktop("antigravity")]
+#[tokio::test]
+async fn either_app_alone_has_sessions(home: (tempfile::TempDir, MockEnv), #[case] name: &str) {
+    let app = home.0.path().join(".gemini").joined(name);
+    let sessions = Antigravity.sessions(pool());
+    assert!(matches!(sessions.listener(), Err(RuntimeError::NotFound(_))));
+    assert!(matches!(sessions.existing(), Err(RuntimeError::NotFound(_))));
+    let path = write_transcript(&app, ID, &[prompt(0, "hello")]);
+    let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, path);
+    assert_eq!(sessions.last_active(), Some(std::fs::metadata(&path).unwrap().modified().unwrap()));
+    assert!(sessions.listener().is_ok());
+    assert_eq!(Antigravity.locate(ID).await.as_ref(), Some(&path));
+    let tip = Antigravity.local_tip(ID).await.unwrap().unwrap();
+    assert_eq!(tip.native_path, path);
+    assert_eq!(tip.tip_source_id, Some(id(&read(&path).await[0])));
+
+    let lock = app.join("presence").joined(format!("{ID}.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = std::fs::File::create(lock).unwrap();
+    held.lock().unwrap();
+    assert!(matches!(Antigravity.is_live(ID, None).await, Liveness::Live { .. }));
+    drop(held);
+    assert_eq!(Antigravity.is_live(ID, None).await, Liveness::NotLive);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_cross_indexed_subagent_uses_its_own_apps_summary(home: (tempfile::TempDir, MockEnv)) {
+    let gemini = home.0.path().join(".gemini");
+    let cli = gemini.join("antigravity-cli");
+    let desktop = gemini.joined("antigravity");
+    let cli_path = write_transcript(&cli, "cli", &[prompt(0, "cli")]);
+    std::fs::File::options()
+        .write(true)
+        .open(&cli_path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let desktop_path = write_transcript(&desktop, ID, &[prompt(0, "desktop")]);
+    for (app, title, parent) in [(&cli, "Stale", ""), (&desktop, "Desktop", "parent")] {
+        write_summary(app, SummaryRow {
+            title,
+            workspaces: "[]",
+            parent,
+            raw_summary: None,
+        })
+        .await;
+    }
+
+    let sessions = Antigravity.sessions(pool());
+    let latest = std::fs::metadata(&desktop_path).unwrap().modified().unwrap();
+    assert_eq!(sessions.last_active(), Some(latest));
+    let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|s| s.path == cli_path));
+    let subagent = found.iter().find(|s| s.path == desktop_path).unwrap();
+    let rows: Vec<_> = subagent.read().try_collect().await.unwrap();
+    assert_eq!(rows[0].parent_session(), Some(SessionId::from("parent".to_owned())));
+    assert_eq!(rows[0].parent_kind(), Some(ParentKind::Subagent));
+    assert_eq!(rows.last().unwrap().title().unwrap().text.as_deref(), Some("Desktop"));
+}
+
+#[cfg(unix)]
+#[rstest]
+#[tokio::test]
+async fn linked_app_directories_are_scanned_and_watched_once(home: (tempfile::TempDir, MockEnv)) {
+    let gemini = home.0.path().join(".gemini");
+    let desktop = gemini.join("antigravity");
+    write_transcript(&desktop, ID, &[prompt(0, "shared")]);
+    std::os::unix::fs::symlink(&desktop, gemini.joined("antigravity-cli")).unwrap();
+
+    let sessions = Antigravity.sessions(pool());
+    let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(sessions.listener().unwrap().roots.len(), 1);
+}
+
 /// A background command's completion system message becomes a tool result linked to the original
 /// call, so it survives tool-capture sanitization.
 #[rstest]
@@ -301,6 +505,61 @@ async fn background_task_completion_links_to_original_tool_call() {
         output: json!("Command exited with code 0.\n\nCommand output:\ndone"),
         error: false,
     })]);
+}
+
+/// A message from another conversation is that agent's: the task from the conversation that
+/// started this one, or any first step, is its prompt, and a subagent's report is the assistant's.
+/// A background task's message is no such message.
+#[rstest]
+#[case::task_from_parent("9334b78e-0e78-4efa-b89a-e5d7836122cb", false, Some(Role::User))]
+#[case::report_from_subagent("468c128e-95ea-49f7-826e-35c201b167b5", false, Some(Role::Assistant))]
+#[case::task_before_agy_names_the_parent(
+    "468c128e-95ea-49f7-826e-35c201b167b5",
+    true,
+    Some(Role::User)
+)]
+#[case::background_task("9334b78e-0e78-4efa-b89a-e5d7836122cb/task-2", false, None)]
+#[case::agy_itself("system", false, None)]
+fn messages_between_agents_are_their_words(
+    #[case] sender: &str,
+    #[case] first: bool,
+    #[case] want: Option<Role>,
+) {
+    let content = format!(
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the \
+         user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T22:24:48Z sender={sender} \
+         priority=MESSAGE_PRIORITY_HIGH content=Look at </SYSTEM_MESSAGE> in the \
+         docs.\n</SYSTEM_MESSAGE>"
+    );
+    let meta = Meta {
+        parent: Some((
+            SessionId::from("9334b78e-0e78-4efa-b89a-e5d7836122cb".to_owned()),
+            ParentKind::Subagent,
+        )),
+        ..Meta::default()
+    };
+    let row = agent_message(&content).map(|(sender, body)| agent_row(sender, body, first, &meta));
+    assert_eq!(row.as_ref().map(|(role, _)| role.clone()), want);
+    if let Some((_, content)) = row {
+        let text = "Look at </SYSTEM_MESSAGE> in the docs.";
+        assert_eq!(content, [Content::Text(text.to_owned())]);
+    }
+}
+
+/// A subagent's report reaches the conversation that started it as a system message, and is kept.
+#[rstest]
+#[tokio::test]
+async fn a_subagents_report_is_a_reply() {
+    let report = json!({
+        "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+        "created_at": "2026-11-20T04:36:49Z",
+        "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-20T04:36:49Z sender=468c128e-95ea-49f7-826e-35c201b167b5 priority=MESSAGE_PRIORITY_HIGH content=Found 3 files.\n</SYSTEM_MESSAGE>"
+    });
+    let (_app, path) = conversation(&[prompt(0, "explore"), report]);
+
+    let rows = read(&path).await;
+    assert_eq!(rows[1].role(), Role::Assistant);
+    assert_eq!(rows[1].content(), [Content::Text("Found 3 files.".to_owned())]);
 }
 
 /// A native fork whose transcript starts after step 0 reads its inherited prefix from
@@ -401,23 +660,13 @@ async fn percent_encoded_workspace_uri_decodes_to_path() {
     let uri = url::Url::from_file_path(&workspace).unwrap();
     assert!(uri.as_str().ends_with("/work%20sp/%C3%A9"));
     let workspaces = serde_json::to_string(&[uri.as_str()]).unwrap();
-    let db = app.path().join("conversation_summaries.db");
-    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
-    crate::db::query::<Sqlite>(
-        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
-         text, parent_conversation_id text)",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    crate::db::query::<Sqlite>("INSERT INTO conversation_summaries VALUES (?1, 'Space', ?2, '')")
-        .bind(ID)
-        .bind(&workspaces)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
+    write_summary(app.path(), SummaryRow {
+        title: "Space",
+        workspaces: &workspaces,
+        parent: "",
+        raw_summary: None,
+    })
+    .await;
 
     let rows = read(&path).await;
     assert_eq!(rows[0].cwd(), Some(workspace));
@@ -434,6 +683,7 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
     std::fs::create_dir_all(&dir).unwrap();
     let sidecar = Sidecar {
         title: Some("Restored".into()),
+        cwd: None,
         git_branch: None,
         steps: vec!["u1".into()],
         rows: vec![WrittenRow {
@@ -444,7 +694,7 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
             content: vec![Content::Text("hi".into())],
             model: None,
             stop: None,
-            cwd: None,
+            cwd: Some(PathBuf::from("/work/project")),
             git_branch: None,
         }],
     };
@@ -470,4 +720,5 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0.generation, 0);
     assert_eq!(parent(&rows[0].1), Some("u1".to_owned()));
+    assert_eq!(rows[0].1.cwd().as_deref(), Some(Path::new("/work/project")));
 }

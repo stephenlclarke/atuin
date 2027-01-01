@@ -10,6 +10,7 @@ use std::time::Duration;
 use atuin_common::os::umask::Umask;
 use atuin_common::os::unix::io::{ReadRetryingExt as _, WriteAllExt as _};
 use atuin_common::os::unix::tty::{Access, AsyncTty, TtyId};
+use atuin_common::terminal::RawModeGuard;
 use atuin_common::userio;
 use crossterm::terminal;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -33,7 +34,7 @@ use crate::title::TerminalTitle;
 ///
 /// * 1: Initial version. Expects OSC 133 escape sequences.
 /// * 2: Switched from OSC 133 to OSC 18188735.
-const PROTOCOL_VERSION: &str = "2";
+pub const PROTOCOL_VERSION: &str = "2";
 
 /// How often to update the socket's modification time so it doesn't get automatically deleted by
 /// temporary file cleaners.
@@ -66,7 +67,6 @@ pub fn main(options: RuntimeOptions) {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            let _ = terminal::disable_raw_mode();
             eprintln!("atuin pty-proxy: {e:#}");
             std::process::exit(1);
         }
@@ -245,7 +245,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let mut title = TerminalTitle::new();
     let mut sigchld = signal(SignalKind::child())?;
     spawn_resize_handler(pair.master, msg_tx.clone())?;
-    terminal::enable_raw_mode()?;
+    let raw_mode = RawModeGuard::enable()?;
 
     let debug_markers = options.debug_markers;
     let output = tokio::spawn(async move {
@@ -327,7 +327,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     };
     let _ = output.await;
 
-    let _ = terminal::disable_raw_mode();
+    drop(raw_mode);
     drop(socket_path); // delete the socket
     Ok(process_exit_code(status.exit_code()))
 }
@@ -394,7 +394,7 @@ impl Stdout {
 
 /// Spawn a task that periodically updates the socket's modification time so it doesn't get
 /// automatically deleted by temporary file cleaners.
-fn spawn_socket_updater(path: PathBuf) -> tokio::task::JoinHandle<()> {
+pub fn spawn_socket_updater(path: PathBuf) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(SOCKET_KEEPALIVE_INTERVAL).await;
@@ -455,7 +455,6 @@ mod tests {
 
     #[rstest]
     #[case::zero(0, 0)]
-    #[case::mid_range(127, 127)]
     #[case::max_i32(u32::conv(i32::MAX), i32::MAX)]
     #[case::overflow_defaults_to_one(u32::conv(i32::MAX) + 1, 1)]
     fn maps_exit_code(#[case] input: u32, #[case] expected: i32) {

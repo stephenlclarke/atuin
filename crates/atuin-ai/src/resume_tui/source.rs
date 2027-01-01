@@ -4,6 +4,7 @@
 //! (read-only, never through the daemon, so the first frame doesn't wait on it); tests use
 //! `super::fake::FakeSource`.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -274,6 +275,21 @@ pub trait SessionSource: Send + Sync {
     /// among its children, never its subagents.
     async fn children(&self, session: &HarnessSession) -> eyre::Result<Vec<SessionRow>>;
 
+    /// [`Self::children`] for many roots at once, keyed by root handle.
+    async fn children_of_many(
+        &self,
+        sessions: &[HarnessSession],
+    ) -> eyre::Result<HashMap<HarnessSession, Vec<SessionRow>>> {
+        let mut out = HashMap::with_capacity(sessions.len());
+        for session in sessions {
+            let children = self.children(session).await?;
+            if !children.is_empty() {
+                out.insert(session.clone(), children);
+            }
+        }
+        Ok(out)
+    }
+
     /// The session's whole conversation, oldest first, for the reader. Reasoning and tool
     /// results never appear; tool calls are folded into [`TranscriptEntry::Tools`].
     async fn transcript(&self, _session: &HarnessSession) -> eyre::Result<Transcript> {
@@ -338,6 +354,7 @@ pub fn harness_badge(harness: HarnessKind) -> &'static str {
         HarnessKind::Hermes => "HE",
         HarnessKind::Vibe => "VI",
         HarnessKind::Antigravity => "AG",
+        HarnessKind::Kimi => "KM",
         HarnessKind::Unknown => "??",
     }
 }
@@ -356,7 +373,7 @@ pub fn harness_arg(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Hermes => Some("hermes"),
         HarnessKind::Vibe => Some("vibe"),
         HarnessKind::Antigravity => Some("antigravity"),
-        HarnessKind::Amp | HarnessKind::Unknown => None,
+        HarnessKind::Amp | HarnessKind::Kimi | HarnessKind::Unknown => None,
     }
 }
 
@@ -375,6 +392,7 @@ pub fn harness_label(harness: HarnessKind) -> &'static str {
         HarnessKind::Hermes => "Hermes Agent",
         HarnessKind::Vibe => "Mistral Vibe",
         HarnessKind::Antigravity => "Antigravity",
+        HarnessKind::Kimi => "Kimi Code",
         HarnessKind::Unknown => "unknown",
     }
 }

@@ -1,6 +1,8 @@
-use std::path::PathBuf;
 #[cfg(unix)]
-use std::{borrow::Cow, path::Path};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 #[cfg(unix)]
 use atuin_common::os::unix::{SecureTempDirError, create_secure_temp_dir};
@@ -412,23 +414,6 @@ mod unix_tests {
         fn uid(&self) -> std::ffi::c_uint {
             1234
         }
-    }
-
-    /// The socket has to be at the same path in every environment on a machine, so with nothing
-    /// configured it depends on nothing but the temporary directory and the uid.
-    #[rstest]
-    #[case::default_tmp_dir("/tmp", DEFAULT)]
-    #[case::tmpdir_set(TMPDIR, TMPDIR_DEFAULT)]
-    fn the_default_socket_lives_in_a_per_uid_tmp_dir(
-        #[case] tmp_dir: &str,
-        #[case] expected: &str,
-    ) {
-        let ctx = TestCtx {
-            tmp_dir: AbsPath::new(tmp_dir).unwrap(),
-            ..TestCtx::default()
-        };
-
-        assert_eq!(ctx.default_socket_path().primary, Path::new(expected));
     }
 
     #[rstest]

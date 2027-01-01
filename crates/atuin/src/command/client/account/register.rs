@@ -9,8 +9,8 @@ use clap::Parser;
 use eyre::{Result, bail};
 use secrecy::ExposeSecret;
 
-use super::PasswordArg;
 use super::login::or_user_input;
+use super::{NewPassword, SecretArg};
 use crate::i18n::fl;
 
 #[derive(Parser, Debug)]
@@ -19,7 +19,7 @@ pub struct Cmd {
     pub username: Option<String>,
 
     #[clap(long, short, help = fl!("arg-password"))]
-    pub password: Option<PasswordArg>,
+    pub password: Option<SecretArg>,
 
     #[clap(long, short)]
     pub email: Option<String>,
@@ -52,7 +52,7 @@ impl Cmd {
             // `--password -` does not swallow stdin before the browser flow.
             let password = match (&self.username, &self.email) {
                 (Some(_), Some(_)) => {
-                    PasswordArg::resolve(self.password.as_ref(), std::io::stdin().lock())?
+                    SecretArg::resolve_password(self.password.as_ref(), std::io::stdin().lock())?
                 }
                 _ => None,
             };
@@ -107,6 +107,8 @@ impl Cmd {
                     password: None,
                     key: None,
                     totp_code: None,
+                    token: None,
+                    reset_store: false,
                     from_registration: true,
                 }
                 .run(settings, store)
@@ -118,8 +120,9 @@ impl Cmd {
 
             let username = or_user_input(self.username.clone(), &fl!("prompt-username"));
             let email = or_user_input(self.email.clone(), &fl!("prompt-email"));
-            let password = PasswordArg::resolve(self.password.as_ref(), std::io::stdin().lock())?
-                .unwrap_or_else(super::login::read_user_password);
+            let password =
+                SecretArg::resolve_password(self.password.as_ref(), std::io::stdin().lock())?
+                    .map_or_else(|| NewPassword::Register.read(), Ok)?;
 
             if password.expose_secret().is_empty() {
                 bail!(fl!("account-provide-password"));

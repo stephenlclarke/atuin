@@ -46,7 +46,7 @@ pub enum AtuinCmd {
     #[couture(category = "advanced")]
     PtyProxy(atuin_pty_proxy::PtyProxy),
 
-    // Plumbing: every shell init calls `atuin uuid` to seed ATUIN_SESSION; not for interactive use.
+    // Plumbing: seeds ATUIN_SESSION for shells that don't make their own; not for interactive use.
     #[command(hide = true, about = fl!("cmd-uuid"))]
     Uuid,
 
@@ -54,6 +54,11 @@ pub enum AtuinCmd {
     #[cfg(feature = "client")]
     #[command(hide = true)]
     GenReference,
+
+    // Plumbing: `atuin wrapped` runs atuin itself with this to play the shader film.
+    #[cfg(feature = "wrapped-gfx")]
+    #[command(hide = true)]
+    WrappedGfx(atuin_wrapped_gfx::Sidecar),
 
     #[command(about = fl!("cmd-contributors"))]
     #[couture(category = "advanced")]
@@ -76,6 +81,9 @@ impl AtuinCmd {
         let _log_guard = match &self {
             #[cfg(feature = "client")]
             Self::Client(_) => None,
+            // The side-car's stderr is the terminal it draws on; it logs to ATUIN_WRAPPED_GFX_LOG.
+            #[cfg(feature = "wrapped-gfx")]
+            Self::WrappedGfx(_) => None,
             _ => Some(crate::logs::LogCtx::try_enable("atuin", &LogConfig::stderr_only())?),
         };
 
@@ -94,6 +102,9 @@ impl AtuinCmd {
                 eprintln!("atuin pty-proxy currently supports unix platforms");
                 std::process::exit(1);
             }
+
+            #[cfg(feature = "wrapped-gfx")]
+            Self::WrappedGfx(sidecar) => std::process::exit(i32::from(sidecar.run())),
 
             Self::Contributors => {
                 contributors::run();
@@ -125,7 +136,6 @@ fn run_pty_proxy(proxy: atuin_pty_proxy::PtyProxy) {
 /// Called on the proxy's runtime: the forwarder is a task there, not a thread of its own.
 #[cfg(all(feature = "daemon", feature = "pty-proxy", unix))]
 fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
-    use std::borrow::Cow;
     use std::sync::Arc;
 
     if is_truthy_env("ATUIN_TERMINAL") {
@@ -141,48 +151,39 @@ fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
     )>(128);
 
     tokio::spawn(async move {
-        let Ok(mut client) = atuin_daemon::HistoryClient::from_settings(&settings).await else {
-            return;
-        };
+        // The daemon may start after this terminal does, so the first output opens the connection.
+        let mut client = None;
 
-        let redactor = Arc::new(settings.security.redactor(settings.secrets_filter));
+        let redactor = Arc::new(settings.security.redactor(settings.builtin_secrets()));
         while let Some((history_id, capture)) = rx.recv().await {
             // Output can carry credentials the command line never showed, e.g. `cat .env`.
             // Swap the string only when something was actually taken out, so that clean
-            // output -- nearly all of it -- reaches the daemon without being copied. Output
-            // that can't be redacted quickly is not kept at all. Redacting is CPU-bound for up
-            // to REDACT_BUDGET, so it stays off the proxy's I/O thread.
+            // output -- nearly all of it -- reaches the daemon without being copied. Redacting
+            // is CPU-bound, for longer the more output there is (up to `max_output_size`), so it
+            // stays off the proxy's I/O thread.
             let redactor = Arc::clone(&redactor);
             let redacted = tokio::task::spawn_blocking(move || {
-                let redact = |output: &mut String| match redactor
-                    .redact_within(output, atuin_common::secrets::REDACT_BUDGET)
-                {
-                    Some(Cow::Borrowed(_)) => true,
-                    Some(Cow::Owned(redacted)) => {
-                        *output = redacted;
-                        true
-                    }
-                    None => false,
-                };
-
                 let mut capture = capture;
-                (redact(&mut capture.output_start)
-                    && capture.output_end.as_mut().is_none_or(redact))
-                .then_some(capture)
+                capture.output_start = redactor.redact_owned(capture.output_start);
+                capture.output_end = capture.output_end.map(|end| redactor.redact_owned(end));
+                capture
             })
             .await;
             let capture = match redacted {
-                Ok(Some(capture)) => capture,
-                Ok(None) => {
-                    tracing::debug!(%history_id, "output took too long to redact; dropping it");
-                    continue;
-                }
+                Ok(capture) => capture,
                 Err(err) => {
                     tracing::debug!(%history_id, ?err, "could not redact output; dropping it");
                     continue;
                 }
             };
 
+            if client.is_none() {
+                client = atuin_daemon::HistoryClient::from_settings(&settings).await.ok();
+            }
+            let Some(client) = &mut client else {
+                tracing::debug!(%history_id, "could not reach the daemon; dropping command output");
+                continue;
+            };
             if let Err(err) = client
                 .register_command_output(
                     history_id,

@@ -1,6 +1,8 @@
-//! Reading Antigravity CLI conversations.
+//! Reading Antigravity conversations.
 //!
-//! `agy` keeps each conversation under `~/.gemini/antigravity-cli`:
+//! The CLI uses `~/.gemini/antigravity-cli` and the desktop apps use `~/.gemini/antigravity`.
+//! Both stores can index the same conversation. Atuin discovers sessions by their transcripts
+//! and reads each session's metadata from the store that holds its transcript.
 //!
 //! - `brain/<id>/.system_generated/logs/transcript_full.jsonl`: one line per step of the
 //!   conversation, appended as the agent works (a user prompt, a model response with its thinking
@@ -10,7 +12,9 @@
 //! - `conversations/<id>.db`: the conversation as agy resumes it, steps as protobuf. Only its
 //!   `parent_references` is read, for the conversation a `/fork` was made from.
 //! - `conversation_summaries.db`: one row per conversation, with its generated title, its
-//!   workspace, and for a subagent the conversation that started it.
+//!   workspace, and for a subagent the conversation that started it. A subagent that a
+//!   `run_workflow` script started names that conversation only in the row's `raw_summary`, in
+//!   the tool call that started it.
 //!
 //! **Ids.** Steps have no id, only their index, and `/rewind` appends the steps of the new branch
 //! under the indexes of the steps it dropped, so a row's id is its step index and a hash of its
@@ -29,7 +33,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
@@ -56,7 +60,7 @@ use crate::harnesstools::session::{
     Checkpoint, Listener, Message, MessageError, Observable, RuntimeError, Session, Sessions,
     WatchError, modified_after,
 };
-use crate::path::{AbsPathBuf, PathBufExt as _};
+use crate::path::{AbsPathBuf, PathBufExt as _, PathExt as _};
 use crate::sync::BlockingPool;
 
 /// The transcript capture reads, with every field whole.
@@ -65,9 +69,20 @@ pub(crate) const TRANSCRIPT_FILE: &str = "transcript_full.jsonl";
 /// The role of the reader's own title rows, which no step has.
 const TITLE_ROW: &str = "atuin-title";
 
-/// Where agy keeps its conversations: `brain/` under its app data directory.
-pub(crate) fn default_root() -> PathBuf {
-    super::app_dir().joined("brain")
+fn default_roots() -> [PathBuf; 2] {
+    super::app_dirs().map(|app| app.joined("brain"))
+}
+
+/// The brain directory and native file of the local copy of conversation `id`.
+pub(crate) async fn locate_local(id: &str) -> Option<(PathBuf, PathBuf)> {
+    let (roots, id) = (default_roots(), id.to_owned());
+    resume::blocking(move || {
+        roots.into_iter().find_map(|root| {
+            let native = locate(&root, &id)?;
+            Some((root, native))
+        })
+    })
+    .await
 }
 
 /// Conversation `id`'s transcript under the brain directory `root`.
@@ -106,8 +121,16 @@ pub struct AntigravitySessions {
 }
 
 impl AntigravitySessions {
-    fn resolve_root(&self) -> PathBuf {
-        self.root.clone().unwrap_or_else(default_root)
+    fn resolve_roots(&self) -> Result<Vec<PathBuf>, RuntimeError> {
+        let mut roots = match &self.root {
+            Some(root) => vec![root.clone()],
+            None => default_roots().into(),
+        };
+        if !roots.iter().any(|root| root.is_dir()) {
+            return Err(RuntimeError::NotFound(roots[0].clone()));
+        }
+        roots.dedup_by(|a, b| a.is_same_path(b));
+        Ok(roots)
     }
 }
 
@@ -115,19 +138,18 @@ impl Sessions for AntigravitySessions {
     type Listener = AntigravityListener;
 
     fn last_active(&self) -> Option<SystemTime> {
-        crate::fs::newest_modified_where(self.resolve_root(), |entry| {
-            let name = entry.file_name();
-            name == TRANSCRIPT_FILE || name == SIDECAR
-        })
+        let newest = |root| {
+            crate::fs::newest_modified_where(root, |entry| {
+                let name = entry.file_name();
+                name == TRANSCRIPT_FILE || name == SIDECAR
+            })
+        };
+        self.resolve_roots().ok()?.into_iter().filter_map(newest).max()
     }
 
     fn listener(&self) -> Result<AntigravityListener, RuntimeError> {
-        let root = self.resolve_root();
-        if !root.is_dir() {
-            return Err(RuntimeError::NotFound(root));
-        }
         Ok(AntigravityListener {
-            root,
+            roots: self.resolve_roots()?,
             pool: self.pool.clone(),
         })
     }
@@ -138,21 +160,20 @@ impl Sessions for AntigravitySessions {
         impl Stream<Item = Result<AntigravitySession, RuntimeError>> + Send + 'static,
         RuntimeError,
     > {
-        let root = self.resolve_root();
-        if !root.is_dir() {
-            return Err(RuntimeError::NotFound(root));
-        }
+        let roots = self.resolve_roots()?;
         let pool = self.pool.clone();
         Ok(async_stream::stream! {
-            let sessions_pool = pool.clone();
-            let scan = pool.run(move || scan(&root, &sessions_pool)).await;
-            match scan {
-                Ok(items) => {
-                    for item in items {
-                        yield item;
+            for root in roots {
+                let sessions_pool = pool.clone();
+                let scan = pool.run(move || scan(&root, &sessions_pool)).await;
+                match scan {
+                    Ok(items) => {
+                        for item in items {
+                            yield item;
+                        }
                     }
+                    Err(cancelled) => yield Err(RuntimeError::Io(std::io::Error::other(cancelled))),
                 }
-                Err(cancelled) => yield Err(RuntimeError::Io(std::io::Error::other(cancelled))),
             }
         })
     }
@@ -162,6 +183,7 @@ impl Sessions for AntigravitySessions {
 fn scan(root: &Path, pool: &BlockingPool) -> Vec<Result<AntigravitySession, RuntimeError>> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(err) => return vec![Err(RuntimeError::Io(err))],
     };
     entries
@@ -191,7 +213,7 @@ impl Observable for Antigravity {
 
 #[derive(Debug, Clone)]
 pub struct AntigravityListener {
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     pool: BlockingPool,
 }
 
@@ -199,35 +221,59 @@ impl Listener for AntigravityListener {
     type Session = AntigravitySession;
 
     fn watch(self) -> impl Stream<Item = Result<AntigravitySession, WatchError>> + Send + 'static {
-        let (root, pool) = (self.root, self.pool);
+        futures::stream::select_all(
+            self.roots.into_iter().map(|root| Box::pin(Self::watch_root(root, self.pool.clone()))),
+        )
+    }
+}
+
+impl AntigravityListener {
+    fn watch_files(root: &Path) -> Result<(PathBuf, TreeWatcher), WatchError> {
+        // TreeWatcher reports canonical paths, including the /private prefix on macOS.
+        let root = AbsPathBuf::canonicalize(root)?.into_path_buf();
+        let filter_root = root.clone();
+        let files = TreeWatcher::builder()
+            .filter(move |path| session_of(&filter_root, path).is_some())
+            .watch(&root)?;
+        Ok((root, files))
+    }
+
+    fn watch_root(
+        root: PathBuf,
+        pool: BlockingPool,
+    ) -> impl Stream<Item = Result<AntigravitySession, WatchError>> + Send + 'static {
         async_stream::stream! {
-            let root = AbsPathBuf::canonicalize(&root).map_or(root, PathBuf::from);
-            let filter_root = root.clone();
-            let files = TreeWatcher::builder()
-                .filter(move |path| session_of(&filter_root, path).is_some())
-                .watch(&root);
-            let files = match files {
-                Ok(files) => files,
-                Err(err) => {
-                    yield Err(WatchError::from(err));
-                    return;
-                }
-            };
-            for await file in files {
-                let (path, stat) = file.into_parts();
-                let Some(id) = session_of(&root, &path) else { continue };
-                let transcript = transcript_path(&root, id.as_ref());
-                let is_sidecar = path.file_name().is_some_and(|n| n == SIDECAR);
-                if is_sidecar && transcript.is_file() {
-                    // Never let a sidecar event replace the live transcript watcher.
+            // Each app can start for the first time or lose its watcher while the other runs.
+            let mut retry = tokio::time::interval(Duration::from_secs(5));
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                retry.tick().await;
+                if !root.is_dir() {
                     continue;
                 }
-                yield Ok(AntigravitySession {
-                    id,
-                    path: transcript,
-                    changes: (!is_sidecar).then_some(stat),
-                    pool: pool.clone(),
-                });
+                let (root, files) = match Self::watch_files(&root) {
+                    Ok(watch) => watch,
+                    Err(err) => {
+                        yield Err(err);
+                        continue;
+                    }
+                };
+                for await file in files {
+                    let (path, stat) = file.into_parts();
+                    let Some(id) = session_of(&root, &path) else { continue };
+                    let transcript = transcript_path(&root, id.as_ref());
+                    let is_sidecar = path.file_name().is_some_and(|n| n == SIDECAR);
+                    if is_sidecar && transcript.is_file() {
+                        // Never let a sidecar event replace the live transcript watcher.
+                        continue;
+                    }
+                    yield Ok(AntigravitySession {
+                        id,
+                        path: transcript,
+                        changes: (!is_sidecar).then_some(stat),
+                        pool: pool.clone(),
+                    });
+                }
             }
         }
     }
@@ -247,35 +293,91 @@ impl Meta {
     async fn read(app: &Path, id: &str) -> Self {
         let mut meta = Self::default();
         let summaries = app.to_path_buf().joined("conversation_summaries.db");
-        let row: Option<(String, String, String)> = async {
-            let mut conn = connect(&summaries).await.ok()?;
-            let row = query_as::<Sqlite, (String, String, String)>(
-                "SELECT title, workspace_uris, parent_conversation_id FROM conversation_summaries \
-                 WHERE conversation_id = ?1",
-            )
-            .bind(id)
-            .fetch_optional(&mut conn)
-            .await;
-            let _ = conn.close().await;
-            row.ok().flatten()
-        }
-        .await;
-        if let Some((title, workspaces, parent)) = row {
-            meta.title = Some(title).filter(|t| !t.trim().is_empty());
-            meta.cwd = serde_json::from_str::<Vec<String>>(&workspaces)
+        let spawner = if let Some(summary) = Summary::read(&summaries, id).await {
+            meta.title = Some(summary.title).filter(|t| !t.trim().is_empty());
+            meta.cwd = serde_json::from_str::<Vec<String>>(&summary.workspaces)
                 .ok()
                 .and_then(|uris| uris.into_iter().next())
                 .and_then(|uri| url::Url::parse(&uri).ok()?.to_file_path().ok());
-            if !parent.is_empty() {
-                meta.parent = Some((SessionId::from(parent), ParentKind::Subagent));
+            if !summary.parent.is_empty() {
+                meta.parent = Some((SessionId::from(summary.parent), ParentKind::Subagent));
             }
-        }
+            summary.spawner
+        } else {
+            None
+        };
+        // A fork's summary may hold the spawn of the conversation that it was forked from, so the
+        // fork's own reference is checked before the spawn.
         if meta.parent.is_none() {
             let db = app.to_path_buf().joined("conversations").joined(format!("{id}.db"));
             meta.parent = forked_from(&db, id).await.map(|from| (from, ParentKind::Fork));
         }
+        if meta.parent.is_none() {
+            meta.parent = spawner.map(|spawner| (spawner, ParentKind::Subagent));
+        }
         meta
     }
+}
+
+/// A conversation's row in `conversation_summaries.db`.
+struct Summary {
+    title: String,
+    workspaces: String,
+    /// The `parent_conversation_id` column, empty for a conversation without a parent and for a
+    /// subagent that a `run_workflow` script started.
+    parent: String,
+    /// The conversation whose tool call started this one, from the row's `raw_summary`. Read only
+    /// when [`Self::parent`] is empty.
+    spawner: Option<SessionId>,
+}
+
+impl Summary {
+    /// Conversation `id`'s row in the summaries database `db`, when there is one.
+    async fn read(db: &Path, id: &str) -> Option<Self> {
+        let mut conn = connect(db).await.ok()?;
+        let summary = Self::query(&mut conn, id).await;
+        let _ = conn.close().await;
+        summary
+    }
+
+    async fn query(conn: &mut SqliteConnection, id: &str) -> Option<Self> {
+        let (title, workspaces, parent) = query_as::<Sqlite, (String, String, String)>(
+            "SELECT title, workspace_uris, parent_conversation_id FROM conversation_summaries \
+             WHERE conversation_id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()??;
+        // A statement of its own, so a database without the column still yields the rest.
+        let spawner = if parent.is_empty() {
+            query_as::<Sqlite, (Vec<u8>,)>(
+                "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(raw,)| spawner(&raw, id))
+        } else {
+            None
+        };
+        Some(Self {
+            title,
+            workspaces,
+            parent,
+            spawner,
+        })
+    }
+}
+
+/// The conversation whose tool call started conversation `id`, as the `raw_summary` of `id`
+/// names it.
+fn spawner(raw: &[u8], id: &str) -> Option<SessionId> {
+    let conversation =
+        pb::SummarySpawn::decode(raw).ok()?.trajectory?.spawn?.invocation?.conversation_id;
+    (!conversation.is_empty() && conversation != id).then(|| SessionId::from(conversation))
 }
 
 async fn connect(db: &Path) -> Result<SqliteConnection, sqlx::Error> {
@@ -408,6 +510,36 @@ fn task_completion(content: &str) -> Option<(&str, &str)> {
     let (task_id, rest) = after.split_once("\" finished with result:\n")?;
     let body = rest.split_once("</SYSTEM_MESSAGE>").map_or(rest, |(body, _)| body).trim_end();
     (!task_id.is_empty()).then_some((task_id, body))
+}
+
+/// The sender and body of a message another conversation sent this one (`[Message] ...
+/// sender=<conversation> priority=... content=<body>`): a subagent's task from the conversation
+/// that started it, or a subagent's report back. A background task's sender is
+/// `<conversation>/task-<n>`, and agy's own is `system`: neither is one.
+fn agent_message(content: &str) -> Option<(&str, &str)> {
+    let (_, after) = content.split_once("[Message] ")?;
+    let (header, body) = after.split_once(" content=")?;
+    let sender = header.split(' ').find_map(|field| field.strip_prefix("sender="))?;
+    if uuid::Uuid::try_parse(sender).is_err() {
+        return None;
+    }
+    let body = body.trim_end();
+    let body = body.strip_suffix("</SYSTEM_MESSAGE>").unwrap_or(body).trim();
+    Some((sender, body))
+}
+
+/// A message from another conversation (see [`agent_message`]) as a row. The task that opens a
+/// subagent, its first step, is its prompt, as a Codex subagent's is. Agy can name the parent only
+/// after the first step lands, so the first step counts whoever sent it. Anything else another
+/// agent sent, such as a subagent's report, is the assistant's, as Codex hands it to the model.
+fn agent_row(sender: &str, body: &str, first: bool, meta: &Meta) -> (Role, Vec<Content>) {
+    let from_parent = meta.parent.as_ref().is_some_and(|(parent, _)| parent.as_ref() == sender);
+    let role = if first || from_parent {
+        Role::User
+    } else {
+        Role::Assistant
+    };
+    (role, vec![Content::Text(body.to_owned())])
 }
 
 /// The `step_index` of the first complete JSONL line in `bytes`, if any.
@@ -575,6 +707,9 @@ impl Reader {
                         })],
                         None,
                     )
+                } else if let Some((sender, body)) = agent_message(&text) {
+                    let (role, content) = agent_row(sender, body, index == 0, meta);
+                    (role, content, None)
                 } else {
                     (Role::System, vec![Content::Text(text)], None)
                 }
@@ -668,6 +803,7 @@ impl Reader {
         previous: Option<String>,
         git_branch: Option<&str>,
     ) -> Option<AntigravityMessage> {
+        let first = step.step_index == 0;
         let text = step.content.as_deref().unwrap_or_default();
         let mut usage = None;
         let mut stop = None;
@@ -719,6 +855,8 @@ impl Reader {
                         output: Value::String(body.to_owned()),
                         error: failed,
                     })])
+                } else if let Some((sender, body)) = agent_message(text) {
+                    agent_row(sender, body, first, meta)
                 } else {
                     (Role::System, vec![Content::Text(text.to_owned())])
                 }
@@ -892,6 +1030,10 @@ impl AntigravitySession {
                 None => None,
             };
             let fallback_branch = sidecar.as_ref().and_then(|s| s.git_branch.as_deref());
+            // Older sidecars only recorded the workspace on individual rows.
+            let fallback_cwd = sidecar.as_ref().and_then(|s| {
+                s.cwd.as_ref().or_else(|| s.rows.iter().rev().find_map(|row| row.cwd.as_ref()))
+            });
             reader.seed(sidecar.as_ref());
             loop {
                 let path = self.path.clone();
@@ -916,10 +1058,11 @@ impl AntigravitySession {
                         break;
                     }
                 };
-                let meta = match self.app_dir() {
+                let mut meta = match self.app_dir() {
                     Some(app) => Meta::read(&app, self.id.as_ref()).await,
                     None => Meta::default(),
                 };
+                meta.cwd = meta.cwd.or_else(|| fallback_cwd.cloned());
                 let meta = Arc::new(meta);
                 let tail_bytes: Vec<u8> = match chunk {
                     ReadChunk::Appended(tail) => tail,
@@ -997,6 +1140,11 @@ impl AntigravitySession {
                                 let at = Checkpoint { generation: starts, ..Checkpoint::new(0, b"") };
                                 last = last.or(Some(at));
                                 for row in &sidecar.rows {
+                                    // The title is emitted below. Replaying its empty row as a
+                                    // step would make it the tip instead of the last reply.
+                                    if matches!(&row.role, Role::Other(role) if role == TITLE_ROW) {
+                                        continue;
+                                    }
                                     yield Ok((
                                         at,
                                         AntigravityMessage::written(row, &meta, fallback_branch),

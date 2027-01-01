@@ -23,7 +23,6 @@ use atuin_common::fs::can_write;
 use atuin_common::harnesstools::plugin::Plugin;
 #[cfg(feature = "ai")]
 use atuin_common::harnesstools::{
-    InstallHookError,
     mcp::InstallMcp as _,
     plugin::InstallPlugin as _,
     session::any::{ObservableExt as _, SessionsExt as _},
@@ -39,11 +38,16 @@ use colored::Colorize;
 #[cfg(feature = "ai")]
 use easy_cast::Conv;
 use eyre::Result;
+use strum::IntoEnumIterator as _;
 use tokio::sync::mpsc;
 use toml_edit::Value;
 use tracing::instrument;
 
+#[cfg(feature = "ai")]
+mod agent_hooks;
 mod agents;
+#[cfg_attr(not(feature = "desktop-capture"), path = "setup/desktop/unavailable.rs")]
+mod desktop;
 mod form;
 #[cfg(feature = "octavo")]
 mod hub;
@@ -55,16 +59,19 @@ mod upload;
 #[cfg(feature = "octavo")]
 mod users_file;
 mod view;
+mod widgets;
 
-use agents::AnyHarness;
 #[cfg(feature = "ai")]
 use agents::Harness;
+use agents::{AnyHarness, HookSet};
 use form::{Flag, Form as _};
+#[cfg(feature = "ai")]
+use plan::Mods;
 #[cfg(feature = "ai")]
 use plan::{AgentHistory, Mcp};
 use plan::{
-    AiResume, Asks, AtuinHub, Choices, CtrlR, Daemon, OutputCapture, Plan, ShellHistory,
-    SyncModeChoice, ThreadUploads, Threads, UpArrow,
+    AiResume, Asks, AtuinHub, Choices, Confirm, CtrlR, Daemon, DesktopApps, DesktopCapture,
+    ListedApps, OutputCapture, Plan, ShellHistory, SyncModeChoice, ThreadUploads, Threads, UpArrow,
 };
 use shell_init::{
     RcDirs, Stripped, Unhooked, install_shell_init, remove_shell_init, shell_inits, shells_here,
@@ -93,14 +100,26 @@ pub struct Cmd {
     choices: Choices,
 }
 
-impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
-    pub async fn run(self, settings: &Settings, db: &Sqlite, store: &SqliteStore) -> Result<()> {
-        let yes = self.yes || self.only || !io::stdout().is_terminal();
-        let found = Found::detect(settings, db).await;
-        let plan = self.plan(&found, yes)?;
+#[cfg(all(feature = "ai", feature = "daemon"))]
+pub(super) mod threads;
 
-        if yes {
+impl Cmd {
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
+    pub async fn run(
+        self,
+        settings: &Arc<Settings>,
+        db: &Sqlite,
+        store: &SqliteStore,
+    ) -> Result<()> {
+        let confirm = if self.yes || self.only || !io::stdout().is_terminal() {
+            Confirm::Yes
+        } else {
+            Confirm::Ask
+        };
+        let found = Found::detect(settings, db).await;
+        let plan = self.plan(&found, confirm)?;
+
+        if confirm == Confirm::Yes {
             let plan = plan.effective();
             if plan.sync == Sync::Cloud && found.syncing() != Some(Sync::Cloud) {
                 eyre::bail!("signing in to Atuin Cloud needs you: run `atuin setup` without --yes");
@@ -108,7 +127,8 @@ impl Cmd {
             let scope = self.scope();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (_answer, answers) = mpsc::unbounded_channel();
-            let offer = Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
+            let Applied { offer, settings } =
+                Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
             if self.no_import {
                 skip_import(&offer, &tx);
             } else {
@@ -117,12 +137,16 @@ impl Cmd {
             #[cfg(feature = "octavo")]
             if let Some(Hub::On { backfill }) = plan.hub() {
                 // Not watched: there's no screen to watch it on.
-                let _upload = turn_on_hub(store, &plan, &found, scope, backfill, &tx).await;
+                let _upload = turn_on_hub(&settings, store, &plan, backfill, &tx).await;
             }
+            desktop::report_what_capture_waits_for(&plan, scope, &settings, &tx).await;
             let mut steps = Vec::new();
             while let Ok(update) = rx.try_recv() {
-                if let Update::Step(step, status) = update {
-                    view::set(&mut steps, step, status);
+                match update {
+                    Update::Step(step, status) => view::set(&mut steps, step, status),
+                    #[cfg(feature = "desktop-capture")]
+                    Update::Also(step, status) => view::also(&mut steps, step, status),
+                    Update::Browser { .. } | Update::NeedKey(_) => {}
                 }
             }
             print_summary(&plan, &found, scope, &steps).await;
@@ -148,22 +172,42 @@ impl Cmd {
 
     /// What's set up here, with what setup proposes unless `--only` says to leave it, and then the
     /// flags: the first screen starts from this, and `--yes` sets it up.
-    fn plan(&self, found: &Found, yes: bool) -> Result<Plan, form::FlagError> {
+    fn plan(&self, found: &Found, confirm: Confirm) -> Result<Plan, form::FlagError> {
+        self.plan_for(found, confirm, Login::current())
+    }
+
+    /// [`plan`](Self::plan) for a user at the screen, so that a test's plan doesn't depend on
+    /// where the test runs.
+    #[cfg(test)]
+    fn plan_at_screen(&self, found: &Found, confirm: Confirm) -> Result<Plan, form::FlagError> {
+        self.plan_for(found, confirm, Login::AtScreen)
+    }
+
+    /// [`plan`](Self::plan) for a user who is logged in at `login`.
+    fn plan_for(
+        &self,
+        found: &Found,
+        confirm: Confirm,
+        login: Login,
+    ) -> Result<Plan, form::FlagError> {
         let flags = self.choices.matches();
         let asks = Asks {
             // As long as Atuin is in one, so it can come out.
             agents: !found.agents.is_empty()
-                || !found.connections.is_empty()
+                || found.any_connected()
                 || plan::Agents::from_args(flags).is_some(),
             hub: AtuinHub::from_args(flags).is_some(),
             searchable: found.imported > 0 || found.threads_here > 0,
             unhooks: self.only && ShellHistory::from_args(flags) == Some(ShellHistory(false)),
+            removes_desktop_capture: DesktopCapture::from_args(flags)
+                == Some(DesktopCapture(false)),
+            away_from_screen: !found.desktop_capture && login == Login::Elsewhere,
         };
         let here = Plan::from_current_state(found, asks);
         let mut plan = if self.only {
             here
         } else {
-            here.proposal(found, yes)
+            here.proposal(found, confirm)
         };
         plan.set_from(flags);
         plan.check(flags)?;
@@ -207,6 +251,30 @@ impl Scope<'_> {
 /// Agents' hooks and Atuin's MCP server need the `ai` feature.
 const AGENTS: bool = cfg!(feature = "ai");
 
+/// Desktop capture needs the `desktop-capture` feature, and reads the accessibility APIs of Linux
+/// and macOS.
+const DESKTOP_CAPTURE: bool =
+    cfg!(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")));
+
+/// Where the user who runs setup is logged in, which decides whether desktop capture can get its
+/// permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Login {
+    /// At the screen, or on a platform that doesn't tie the permission to the screen.
+    AtScreen,
+    /// Elsewhere, such as over SSH, on a platform that requires console presence.
+    Elsewhere,
+}
+
+impl Login {
+    fn current() -> Self {
+        if desktop::is_away_from_screen() {
+            return Self::Elsewhere;
+        }
+        Self::AtScreen
+    }
+}
+
 /// Agent threads need a daemon to capture them, and the `ai` feature to read them.
 const THREADS: bool = cfg!(all(feature = "ai", feature = "daemon"));
 
@@ -215,6 +283,9 @@ const SYNC: bool = cfg!(feature = "sync");
 
 /// Atuin Hub needs the hub client, which `octavo` builds in.
 const HUB: bool = cfg!(feature = "octavo");
+
+/// Atuin's mod is embedded in builds with the `ai-harness` feature.
+const MODS: bool = cfg!(feature = "ai-harness");
 
 /// `--sync`: `cloud`, `off`, or a server's address.
 fn parse_sync(value: &str) -> Result<Sync, String> {
@@ -250,7 +321,7 @@ pub struct Found {
     hooked: bool,
     /// The shells whose rc file loads Atuin.
     inits: Vec<Shell>,
-    /// The shells here setup can hook into: those on `PATH`, or with an rc file.
+    /// The shells here setup can hook into: those in `PATH`, or with an rc file.
     shells: Vec<Shell>,
     /// The keys that the config and the `atuin init` flags turn on, which the key rows of the
     /// form start from. `atuin init` binds ctrl-t only while threads are on as well.
@@ -266,6 +337,12 @@ pub struct Found {
     threads: bool,
     /// Whether output is captured, as configured now.
     output: bool,
+    /// Whether the desktop is captured, as configured now.
+    desktop_capture: bool,
+    /// Which applications desktop capture reads, as the first screen offers it.
+    desktop_apps: DesktopApps,
+    /// Whether `desktop_capture.apps` already lists at least one application.
+    desktop_listed_apps: ListedApps,
     /// Whether the daemon keeps the output proxies send it, `output.enabled`, which it does for
     /// one started by hand without `pty_proxy.enabled`.
     saves_output: bool,
@@ -286,7 +363,8 @@ pub struct Found {
     sync_mode: SyncMode,
     /// Which agent threads Atuin Hub uploads while it's on, as configured now.
     upload_threads: ThreadUploads,
-    /// The agents Atuin is in, and how.
+    /// The agents Atuin is in, and how. An agent with only the prompt hook is here, so that setup
+    /// can take the hook out, but it isn't connected to Atuin (see [`Connection::connects`]).
     connections: Vec<(AnyHarness, Connection)>,
     /// Whether Atuin Hub is on, as configured now.
     hub: bool,
@@ -299,7 +377,7 @@ fn planned_keys(plan: &Plan, scope: Scope<'_>) -> KeySet {
         Key::UpArrow => scope.covers::<UpArrow>(),
         Key::AiResume => plan.threads.0 && scope.covers::<AiResume>(),
     };
-    KeySet::all().iter().filter(|&key| plan.shell.0 && covered(key)).collect()
+    Key::iter().filter(|&key| plan.shell.0 && covered(key)).collect()
 }
 
 /// The keybindings that will be enabled once setup applies `plan`. Setup writes these to the config
@@ -314,17 +392,17 @@ fn planned_keys(plan: &Plan, scope: Scope<'_>) -> KeySet {
 fn keys_after(plan: &Plan, found: &Found, scope: Scope<'_>) -> Keybindings {
     let planned = planned_keys(plan, scope);
     Keybindings {
-        ctrl_r: if planned.contains(Key::CtrlR) {
+        ctrl_r: if planned.contains(&Key::CtrlR) {
             plan.ctrl_r.0
         } else {
             found.keys.ctrl_r
         },
-        up_arrow: if planned.contains(Key::UpArrow) {
+        up_arrow: if planned.contains(&Key::UpArrow) {
             plan.up_arrow.0
         } else {
             found.keys.up_arrow
         },
-        ai_resume: if planned.contains(Key::AiResume) {
+        ai_resume: if planned.contains(&Key::AiResume) {
             plan.ai_resume.0
         } else {
             found.keys.ai_resume
@@ -335,10 +413,18 @@ fn keys_after(plan: &Plan, found: &Found, scope: Scope<'_>) -> Keybindings {
 /// What of Atuin an agent has: hooks that run it, its MCP server, and its plugin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Connection {
-    hooks: bool,
+    hooks: HookSet,
     mcp: bool,
     /// As installed for the agent's configuration here, even by a removal that didn't finish.
     plugin: bool,
+}
+
+impl Connection {
+    /// Whether the agent is connected to Atuin. The prompt hook alone doesn't connect an agent,
+    /// because the prompt hook comes and goes with desktop capture.
+    const fn connects(self) -> bool {
+        self.hooks.history || self.mcp || self.plugin
+    }
 }
 
 impl Found {
@@ -347,6 +433,7 @@ impl Found {
         let dirs = RcDirs::here();
         let inits = shell_inits(&dirs).await;
         let keys_set_by_env = keys_set_by_env();
+        let desktop = desktop::found(settings);
         #[cfg(feature = "octavo")]
         let (upload_threads, hub) = hub::found().await;
         // As a build with Atuin Hub would read an unset config.
@@ -372,6 +459,9 @@ impl Found {
             keys_set_by_env,
             threads: settings.threads.enabled,
             output: settings.output.limits().is_some() && settings.pty_proxy.enabled,
+            desktop_capture: desktop.capture,
+            desktop_apps: desktop.apps,
+            desktop_listed_apps: desktop.listed,
             saves_output: settings.output.limits().is_some(),
             daemon: settings.daemon.enabled,
             daemon_running: daemon_running(settings),
@@ -390,18 +480,30 @@ impl Found {
         self.agents.iter().map(|&(agent, _)| agent).collect()
     }
 
-    /// The agents Atuin is in, and those with its hooks, or its MCP server.
+    /// The agents that are connected to Atuin (see [`Connection::connects`]).
     fn connected(&self) -> Vec<AnyHarness> {
-        self.connections.iter().map(|&(agent, _)| agent).collect()
+        let connected = self.connections.iter().filter(|(_, how)| how.connects());
+        connected.map(|&(agent, _)| agent).collect()
+    }
+
+    /// Whether Atuin is connected to any agent.
+    fn any_connected(&self) -> bool {
+        self.connections.iter().any(|(_, how)| how.connects())
     }
 
     fn hooked_agents(&self) -> Vec<AnyHarness> {
-        self.connections.iter().filter(|(_, how)| how.hooks).map(|&(agent, _)| agent).collect()
+        let hooked = self.connections.iter().filter(|(_, how)| how.hooks.history);
+        hooked.map(|&(agent, _)| agent).collect()
     }
 
     #[cfg(feature = "ai")]
     fn plugin_agents(&self) -> Vec<AnyHarness> {
         self.connections.iter().filter(|(_, how)| how.plugin).map(|&(agent, _)| agent).collect()
+    }
+
+    /// Whether an agent with Atuin's hooks has Atuin's mod.
+    fn mods(&self) -> bool {
+        self.connections.iter().any(|(_, how)| how.hooks.history && how.plugin)
     }
 
     /// Whether a run over `scope` takes the keybinding flags off the `atuin init` lines.
@@ -427,6 +529,23 @@ impl Found {
         }
     }
 
+    /// What of Atuin `agent` had when setup started.
+    #[cfg(feature = "ai")]
+    fn connection(&self, agent: AnyHarness) -> Connection {
+        let found = self.connections.iter().find(|(a, _)| a.name() == agent.name());
+        found.map(|&(_, connection)| connection).unwrap_or_default()
+    }
+
+    /// Returns whether `agent`'s configuration had Atuin's MCP server when setup started.
+    #[cfg(feature = "ai")]
+    fn mcp_entry(&self, agent: AnyHarness) -> McpEntry {
+        if self.connections.iter().any(|(a, how)| how.mcp && a.name() == agent.name()) {
+            McpEntry::Present
+        } else {
+            McpEntry::Absent
+        }
+    }
+
     fn mcp_agents(&self) -> Vec<AnyHarness> {
         self.connections.iter().filter(|(_, how)| how.mcp).map(|&(agent, _)| agent).collect()
     }
@@ -438,6 +557,18 @@ impl Found {
     /// Where this machine syncs now, if it's signed in.
     fn syncing(&self) -> Option<Sync> {
         self.signed_in.then(|| self.server.clone().map_or(Sync::Cloud, Sync::Server))
+    }
+
+    /// Whether Atuin is already set up on this machine, so turning everything off still removes
+    /// existing setup.
+    fn is_set_up(&self) -> bool {
+        self.hooked
+            || !self.inits.is_empty()
+            || self.any_connected()
+            || self.threads
+            || self.output
+            || self.desktop_capture
+            || self.syncing().is_some()
     }
 }
 
@@ -473,33 +604,6 @@ pub enum Hub {
     },
 }
 
-/// What a run does about Atuin Hub, for the plugin that comes and goes with it.
-#[cfg(feature = "ai")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HubChange {
-    #[cfg(feature = "octavo")]
-    TurnedOn,
-    #[cfg(feature = "octavo")]
-    TurnedOff,
-    /// As it was, which is also how a run that couldn't turn it on leaves it.
-    Left,
-    /// This atuin was built without Atuin Hub, so it can't tell whether it is on, and must not
-    /// take it for off.
-    Unknown,
-}
-
-#[cfg(feature = "ai")]
-impl HubChange {
-    /// What a run that does nothing about Atuin Hub did about it.
-    const fn untouched() -> Self {
-        if HUB {
-            Self::Left
-        } else {
-            Self::Unknown
-        }
-    }
-}
-
 /// The lines of the list setup shows while it works, in the order shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
@@ -507,8 +611,16 @@ pub enum Step {
     Config,
     Shells,
     Output,
+    #[cfg(feature = "desktop-capture")]
+    DesktopCapture,
+    /// Another `atuin` binary that will stop desktop capture. The step's explanation needs a line
+    /// of its own to read whole.
+    #[cfg(feature = "desktop-capture")]
+    DesktopCaptureConflict,
     #[cfg(feature = "ai")]
     AgentHooks,
+    #[cfg(feature = "ai")]
+    Mods,
     #[cfg(feature = "ai")]
     Mcp,
     Daemon,
@@ -529,10 +641,37 @@ pub enum Status {
     Failed(String),
 }
 
+impl Status {
+    /// This status with the phrase of `later` after its own, as [`summary`] joins phrases. The
+    /// joined status fails when either status failed, and `later` replaces a running status.
+    #[cfg(feature = "desktop-capture")]
+    fn and(self, later: Self) -> Self {
+        let failed = matches!(self, Self::Failed(_)) || matches!(later, Self::Failed(_));
+        let (Self::Done(mut text) | Self::Failed(mut text)) = self else {
+            return later;
+        };
+        let (Self::Done(added) | Self::Failed(added)) = &later else {
+            return later;
+        };
+        text.push_str("; ");
+        let mut chars = added.chars();
+        text.extend(chars.next().into_iter().flat_map(char::to_lowercase));
+        text.push_str(chars.as_str());
+        if failed {
+            Self::Failed(text)
+        } else {
+            Self::Done(text)
+        }
+    }
+}
+
 /// What the steps tell the screen.
 #[derive(Debug)]
 pub enum Update {
     Step(Step, Status),
+    /// A status whose phrase joins what the step says already, as [`Status::and`] joins them.
+    #[cfg(feature = "desktop-capture")]
+    Also(Step, Status),
     /// Sign-in is waiting on the browser, at this address, showing this code.
     Browser {
         url: String,
@@ -558,9 +697,24 @@ fn send(tx: &Updates, step: Step, status: Status) {
     let _ = tx.send(Update::Step(step, status));
 }
 
+/// Adds the phrase of `status` to what `step` says already.
+#[cfg(feature = "desktop-capture")]
+fn send_also(tx: &Updates, step: Step, status: Status) {
+    let _ = tx.send(Update::Also(step, status));
+}
+
+/// What [`apply`] produced for the steps that follow it.
+struct Applied {
+    /// What setup offers to import, once sign-in has said what the account holds.
+    offer: Offer,
+    /// Settings reloaded after writing the config.
+    settings: Arc<Settings>,
+}
+
 /// Do what `plan` says, telling the screen as it goes, up to the imports and Atuin Hub.
-/// Sign-in, if any, reads `answers`. Returns what there is to import, now sign-in has said what
-/// the account holds.
+///
+/// Sign-in, if any, reads `answers`. Returns what there is to import together with the freshly
+/// reloaded settings.
 async fn apply(
     plan: &Plan,
     found: &Found,
@@ -568,20 +722,15 @@ async fn apply(
     store: &SqliteStore,
     tx: &Updates,
     answers: mpsc::UnboundedReceiver<Answer>,
-) -> Result<Offer> {
+) -> Result<Applied> {
     let changed = write_config(plan, found, scope).await?;
     if matches!(scope, Scope::Flagged(_)) && !changed.is_empty() {
         let changed = format!("Set {} in your config", join_with_and(&changed));
         send(tx, Step::Config, Status::Done(changed));
     }
     #[cfg(feature = "octavo")]
-    if plan.hub() == Some(Hub::Off) {
-        let plugins = agent_changes(plan, found, scope).plugins.changes(HubChange::TurnedOff);
-        if found.hub {
-            send_hub(hub::disable(tx).await, &plugins, tx).await;
-        } else if !plugins.remove.is_empty() {
-            send_hub(Status::Done("Atuin Hub is off".into()), &plugins, tx).await;
-        }
+    if plan.hub() == Some(Hub::Off) && found.hub {
+        send(tx, Step::Hub, hub::disable(tx).await);
     }
 
     // The config now holds the keys that the flags chose, so the flags can come off without
@@ -596,37 +745,13 @@ async fn apply(
     // Before anything writes records, so the daemon and sign-in agree on it.
     paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
 
-    let hooks = async {
-        if scope.covers::<ShellHistory>() || scope.covers::<plan::Shells>() {
-            let named = scope.flagged::<plan::Shells>().map(|shells| shells.0);
-            let shells = changes::<_, ShellHistory>(
-                scope,
-                plan.shell.0,
-                &plan.shells.0,
-                &found.inits,
-                named.as_deref(),
-                PartialEq::eq,
-            );
-            let elsewhere = !plan.shell.0 && found.hooked && found.inits.is_empty();
-            hook_shells(&shells, elsewhere, notes, tx);
-        } else if let Some(status) = summary(notes.done, notes.failed) {
-            send(tx, Step::Shells, status);
-        }
-        #[cfg(feature = "ai")]
-        connect(plan, found, scope, tx).await;
-        if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
-            capture_output(plan.output.0, &settings, tx).await;
-        }
-        if stops_daemon(plan, found, scope) {
-            stop_daemon(&settings, tx).await;
-        }
-        if wakes_daemon(plan, found, scope) {
-            start_daemon(&settings, tx).await;
-        }
-    };
+    let hooks = apply_hooks(plan, found, scope, &changed, notes, &settings, tx);
     if !scope.covers::<Sync>() {
         hooks.await;
-        return Ok(Offer::default());
+        return Ok(Applied {
+            offer: Offer::default(),
+            settings,
+        });
     }
     let sync = sync(plan, found, &settings, store, tx, answers);
 
@@ -657,55 +782,74 @@ async fn apply(
     } else {
         Account::None
     };
-    if matches!(scope, Scope::Flagged(_)) {
-        return Ok(Offer::default());
-    }
-    Ok(offer(plan, found, account, tx))
+    let offer = if matches!(scope, Scope::Flagged(_)) {
+        Offer::default()
+    } else {
+        offer(plan, found, account, tx)
+    };
+    Ok(Applied { offer, settings })
 }
 
-/// Turn Atuin Hub on, once sign-in has said who the account is, so the hub can say whether
-/// it has it, and after the imports, so what it uploads takes them in. Once it is on, the agents
-/// with Atuin's hooks get its plugin. Returns the upload to watch, if it started one.
-#[cfg(feature = "octavo")]
-async fn turn_on_hub(
-    store: &SqliteStore,
+/// Applies the local shell, agent, output, desktop capture, and daemon steps of `plan`.
+async fn apply_hooks(
     plan: &Plan,
     found: &Found,
     scope: Scope<'_>,
+    changed: &[&str],
+    notes: ShellNotes,
+    settings: &Settings,
+    tx: &Updates,
+) {
+    if scope.covers::<ShellHistory>() || scope.covers::<plan::Shells>() {
+        let named = scope.flagged::<plan::Shells>().map(|shells| shells.0);
+        let shells = changes::<_, ShellHistory>(
+            scope,
+            plan.shell.0,
+            &plan.shells.0,
+            &found.inits,
+            named.as_deref(),
+            PartialEq::eq,
+        );
+        let elsewhere = !plan.shell.0 && found.hooked && found.inits.is_empty();
+        hook_shells(&shells, elsewhere, notes, tx);
+    } else if let Some(status) = summary(notes.done, notes.failed) {
+        send(tx, Step::Shells, status);
+    }
+    #[cfg(feature = "ai")]
+    let agents = connect(plan, found, scope, tx).await;
+    if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
+        capture_output(plan.output.0, settings, tx).await;
+    }
+    #[cfg_attr(not(feature = "ai"), expect(unused_variables, reason = "only agents read it"))]
+    let desktop = desktop::apply(plan, found, scope, changed, settings, tx).await;
+    #[cfg(feature = "ai")]
+    {
+        let prompt = desktop::prompt_hooks(agents.touched(), desktop, settings);
+        agent_hooks::apply(found, &agents, prompt, tx).await;
+    }
+    if stops_daemon(plan, found, scope) {
+        stop_daemon(settings, tx).await;
+    }
+    if wakes_daemon(plan, found, scope) {
+        start_daemon(settings, tx).await;
+    }
+}
+
+/// Turn Atuin Hub on, once sign-in has said who the account is, so the hub can say whether
+/// it has it, and after the imports, so what it uploads takes them in. Returns the upload to
+/// watch, if it started one.
+#[cfg(feature = "octavo")]
+async fn turn_on_hub(
+    settings: &Arc<Settings>,
+    store: &SqliteStore,
+    plan: &Plan,
     backfill: bool,
     tx: &Updates,
 ) -> Option<upload::Upload> {
-    let hub::Enabled { status, upload } = match Settings::new() {
-        Ok(settings) => {
-            let uploads = plan.upload_threads.0;
-            hub::enable(&Arc::new(settings), store, backfill, uploads, tx).await
-        }
-        Err(e) => hub::Enabled {
-            status: Status::Failed(format!(
-                "Couldn't turn on Atuin Hub ({e:#}). Run `atuin setup --hub` to try again"
-            )),
-            upload: None,
-        },
-    };
-    let plugins = agent_changes(plan, found, scope).plugins.changes(HubChange::TurnedOn);
-    send_hub(status, &plugins, tx).await;
+    let uploads = plan.upload_threads.0;
+    let hub::Enabled { status, upload } = hub::enable(settings, store, backfill, uploads, tx).await;
+    send(tx, Step::Hub, status);
     upload
-}
-
-/// Send the hub step's `status`. One that is done is sent with what `plugins` then does: Atuin's
-/// plugin goes in and comes out with Atuin Hub, so a step that failed leaves it where it is.
-#[cfg(feature = "octavo")]
-async fn send_hub(status: Status, plugins: &Changes<AnyHarness>, tx: &Updates) {
-    let Status::Done(hub) = status else {
-        return send(tx, Step::Hub, status);
-    };
-    let (mut done, mut failures) = (vec![hub], Vec::new());
-    #[cfg(feature = "ai-harness")]
-    install_plugins(&plugins.add, &mut done, &mut failures).await;
-    uninstall_plugins(&plugins.remove, &mut done, &mut failures).await;
-    if let Some(status) = summary(done, failures) {
-        send(tx, Step::Hub, status);
-    }
 }
 
 /// What the account this machine syncs with has already. Importing that here before its data
@@ -839,8 +983,18 @@ async fn import(offer: &Offer, tx: &Updates, wait: bool, daemon: bool) {
         } else {
             format!("{} threads", count(threads))
         };
-        send(tx, Step::Threads, Status::Running(format!("Importing {threads}")));
-        let status = match import_threads(wait).await {
+        let importing = format!("Importing {threads}");
+        send(tx, Step::Threads, Status::Running(importing.clone()));
+        let imported = async {
+            let mut client = threads_client(|progress| {
+                let text = format!("{importing}\n{}", rebuild_wait(progress));
+                send(tx, Step::Threads, Status::Running(text));
+            })
+            .await?;
+            send(tx, Step::Threads, Status::Running(importing));
+            import_threads(&mut client, wait).await
+        };
+        let status = match imported.await {
             Ok(None) => Status::Done(format!("{done} {threads}{later}")),
             Ok(Some(failed)) => Status::Failed(format!(
                 "Imported {threads}, but couldn't read {} of their lines. Try `atuin threads \
@@ -855,30 +1009,65 @@ async fn import(offer: &Offer, tx: &Updates, wait: bool, daemon: bool) {
     }
 }
 
-/// Have the daemon import every harness's threads, in the background unless `wait`. Returns how
-/// many transcript lines and directory reads failed, if it waited and any did.
+/// A client of the daemon that is ready to import threads.
+///
+/// The daemon refuses imports when it is rebuilding its threads index, so `threads_client` waits
+/// for the rebuild to finish first. `threads_client` calls `rebuilding` with the rebuild's
+/// progress each time that it finds the daemon still rebuilding.
 #[cfg(all(feature = "ai", feature = "daemon"))]
-async fn import_threads(wait: bool) -> Result<Option<NonZeroU64>> {
-    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
-
+async fn threads_client(rebuilding: impl FnMut((u64, u64))) -> Result<atuin_daemon::AiClient> {
     let settings = Settings::new()?;
     // A daemon already running picks the new config up itself; this starts one that isn't.
     super::daemon::ready_client(&settings).await?;
     let mut client = atuin_daemon::AiClient::from_settings(&settings).await?;
-    client.wait_for_sessions(|_| {}).await?;
+    client.wait_for_sessions(rebuilding).await?;
+    Ok(client)
+}
+
+/// Have the daemon import every harness's threads, in the background unless `wait`. Returns how
+/// many transcript lines and directory reads failed, if it waited and any did.
+#[cfg(all(feature = "ai", feature = "daemon"))]
+async fn import_threads(
+    client: &mut atuin_daemon::AiClient,
+    wait: bool,
+) -> Result<Option<NonZeroU64>> {
     if !wait {
         client.import_sessions_in_background().await?;
         return Ok(None);
     }
-    let mut events = client.import_sessions(None).await?;
-    let mut failed = None;
+    Ok(NonZeroU64::new(import_local_threads(client, None).await?.failed))
+}
+
+#[cfg(all(feature = "ai", feature = "daemon"))]
+struct LocalImport {
+    conversations: usize,
+    failed: u64,
+}
+
+#[cfg(all(feature = "ai", feature = "daemon"))]
+async fn import_local_threads(
+    client: &mut atuin_daemon::AiClient,
+    harness: Option<atuin_client::ai_session::HarnessKind>,
+) -> Result<LocalImport> {
+    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
+
+    let mut changed = std::collections::HashSet::new();
+    let mut failed = 0;
+    let mut events = client.import_sessions(harness).await?;
     while let Some(event) = events.message().await? {
-        // A line or directory it couldn't read counts here, not as a stream error.
-        if let Some(Event::Summary(summary)) = event.event {
-            failed = NonZeroU64::new(summary.failed);
+        match event.event {
+            Some(Event::Progress(p)) if p.imported > 0 => {
+                changed.insert((p.harness, p.session_id));
+            }
+            // A line or directory it couldn't read counts here, not as a stream error.
+            Some(Event::Summary(summary)) => failed = summary.failed,
+            _ => {}
         }
     }
-    Ok(failed)
+    Ok(LocalImport {
+        conversations: changed.len(),
+        failed,
+    })
 }
 
 #[cfg(not(feature = "daemon"))]
@@ -1041,15 +1230,17 @@ fn config_changes(
     let planned = planned_keys(plan, scope);
     let strips = found.strips_flags(scope);
     let in_settings = Keybindings::from_settings(settings);
-    for key in KeySet::all() {
+    for key in Key::iter() {
         let differs = keys.get(key) != in_settings.get(key);
         // Either the user decided the key, or an init flag removed by setup decided it. A key that
         // an environment variable chooses is written even if `settings`, which holds the variable's
         // value, agrees, to ensure that Atuin will bind the key as requested without the variable.
-        if (planned.contains(key) || strips) && (differs || found.keys_set_by_env.contains(key)) {
+        if (planned.contains(&key) || strips) && (differs || found.keys_set_by_env.contains(&key)) {
             changes.push((key.setting(), Value::from(keys.get(key))));
         }
     }
+
+    desktop::push_config_changes(plan, found, scope, settings, &mut changes);
 
     if scope.covers::<Threads>() && plan.threads.0 != settings.threads.enabled {
         changes.push(("threads.enabled", Value::from(plan.threads.0)));
@@ -1129,86 +1320,45 @@ fn hook_shells(changes: &Changes<Shell>, elsewhere: bool, notes: ShellNotes, tx:
     }
 }
 
-/// Hook the agents into Atuin and connect them to its MCP server, as far as `scope` reaches.
+/// Give the agents Atuin's mod and connect them to its MCP server, as far as `scope` reaches.
+/// Returns what `plan` changes of the agents, for the hooks that [`agent_hooks`] gives them.
 #[cfg(feature = "ai")]
-async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) {
-    let AgentChanges {
-        hooks,
-        plugins,
-        mcp,
-    } = agent_changes(plan, found, scope);
-    if let Some(hooks) = hooks {
-        hook_agents(&hooks, &plugins, tx).await;
+async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) -> AgentChanges {
+    let changes = agent_changes(plan, found, scope);
+    if let Some(mods) = &changes.mods {
+        change_mods(mods, tx).await;
     }
-    if let Some(mcp) = mcp {
-        connect_agents(&mcp, tx).await;
+    if let Some(mcp) = &changes.mcp {
+        connect_agents(mcp, found, tx).await;
     }
+    changes
 }
 
-/// What setup changes of the agents' hooks, and of their MCP server: `None` for a part it leaves
-/// as it is. With them, what that means for Atuin's plugin in the agents.
+/// Whether a run reached the agents' hooks or their MCP server.
+#[cfg(feature = "ai")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentsTouched {
+    Touched,
+    Untouched,
+}
+
+/// What setup changes of the agents' hooks, Atuin's mod in them, and their MCP server: `None` for
+/// a part it leaves as it is.
 #[cfg(feature = "ai")]
 struct AgentChanges {
     hooks: Option<Changes<AnyHarness>>,
-    plugins: PluginChanges,
+    mods: Option<Changes<AnyHarness>>,
     mcp: Option<Changes<AnyHarness>>,
 }
 
-/// What a run means for Atuin's plugin in the agents. Turning Atuin Hub on, as `atuin setup
-/// --hub` does, is the one thing that gives an agent the plugin, and only an agent with Atuin's
-/// hooks. An agent keeps it until it loses the hooks or Atuin Hub is turned off.
 #[cfg(feature = "ai")]
-#[derive(Debug)]
-struct PluginChanges {
-    /// The agents with Atuin's hooks once the run is done.
-    hooked: Vec<AnyHarness>,
-    /// The agents with the plugin now, even from a removal that didn't finish.
-    plugged: Vec<AnyHarness>,
-    /// The agents the run gives hooks while Atuin Hub is on and stays so.
-    #[cfg(feature = "ai-harness")]
-    hooked_with_hub_on: Vec<AnyHarness>,
-}
-
-#[cfg(feature = "ai")]
-impl PluginChanges {
-    /// Whether `agent` has the plugin once the run is done, given what the run did about Atuin
-    /// Hub.
-    fn has(&self, agent: AnyHarness, hub: HubChange) -> bool {
-        let is_in = |agents: &[AnyHarness]| agents.iter().any(|a| a.name() == agent.name());
-        match hub {
-            #[cfg(feature = "octavo")]
-            HubChange::TurnedOn => is_in(&self.hooked),
-            #[cfg(feature = "octavo")]
-            HubChange::TurnedOff => false,
-            // Nothing was learned of Atuin Hub, so only losing the hooks takes the plugin out.
-            HubChange::Left | HubChange::Unknown => is_in(&self.hooked) && is_in(&self.plugged),
+impl AgentChanges {
+    const fn touched(&self) -> AgentsTouched {
+        if self.hooks.is_some() || self.mcp.is_some() {
+            AgentsTouched::Touched
+        } else {
+            AgentsTouched::Untouched
         }
-    }
-
-    /// The agents to install the plugin in, and those to take it out of, given what the run did
-    /// about Atuin Hub. Turning it on installs again in an agent that has the plugin, which is
-    /// how a newer build of it gets there.
-    fn changes(&self, hub: HubChange) -> Changes<AnyHarness> {
-        let has = |agent: &&AnyHarness| self.has(**agent, hub);
-        #[cfg(feature = "octavo")]
-        let installs = hub == HubChange::TurnedOn;
-        // A build without Atuin Hub can't turn it on.
-        #[cfg(not(feature = "octavo"))]
-        let installs = false;
-        Changes {
-            add: self.hooked.iter().filter(|agent| installs && has(agent)).copied().collect(),
-            remove: self.plugged.iter().filter(|agent| !has(agent)).copied().collect(),
-        }
-    }
-
-    /// The agents that get hooks in a run that isn't `atuin setup --hub`, with Atuin Hub on:
-    /// the plugin has a build for them, and they have it only once that is run again.
-    #[cfg(feature = "ai-harness")]
-    fn waiting(&self) -> Vec<AnyHarness> {
-        let waits = |agent: &&AnyHarness| {
-            agent.with_plugin().is_some() && !self.has(**agent, HubChange::untouched())
-        };
-        self.hooked_with_hub_on.iter().filter(waits).copied().collect()
     }
 }
 
@@ -1222,115 +1372,86 @@ fn agent_changes(plan: &Plan, found: &Found, scope: Scope<'_>) -> AgentChanges {
     let named = scope.flagged::<plan::Agents>().map(|agents| agents.0);
     let named = named.as_deref();
     let (hooks, mcp) = (scope.covers::<AgentHistory>(), scope.covers::<Mcp>());
-    let alone = named.is_some() && !hooks && !mcp;
+    let alone = named.is_some() && !hooks && !mcp && !scope.covers::<Mods>();
     let hooks = (hooks || alone).then(|| {
         let (on, had) = (plan.agent_history.0, found.hooked_agents());
-        let hookable: Vec<_> = agents.iter().copied().filter(Harness::supports_hooks).collect();
+        let hookable: Vec<_> =
+            agents.iter().copied().filter(|agent| agent.offered_hooks().history).collect();
         changes::<_, AgentHistory>(scope, on, &hookable, &had, named, same)
     });
-    let plugins = {
-        let had = found.hooked_agents();
-        let add = hooks.as_ref().map_or(&[][..], |hooks| &hooks.add);
-        let remove = hooks.as_ref().map_or(&[][..], |hooks| &hooks.remove);
-        let is_in = |list: &[AnyHarness], agent: &AnyHarness| list.iter().any(|a| same(a, agent));
-        let stays = |agent: &&AnyHarness| !is_in(remove, agent) && !is_in(add, agent);
-        PluginChanges {
-            hooked: add.iter().chain(had.iter().filter(stays)).copied().collect(),
-            plugged: found.plugin_agents(),
-            #[cfg(feature = "ai-harness")]
-            hooked_with_hub_on: match plan.hub() {
-                None if found.hub => add.to_vec(),
-                None | Some(Hub::On { .. } | Hub::Off) => Vec::new(),
-            },
-        }
-    };
+    let mods = (hooks.is_some() || scope.covers::<Mods>())
+        .then(|| mod_changes(plan, found, scope, hooks.as_ref()));
     let mcp = (mcp || alone).then(|| {
         let (on, had) = (plan.mcp.0, found.mcp_agents());
         changes::<_, Mcp>(scope, on, agents, &had, named, same)
     });
-    AgentChanges {
-        hooks,
-        plugins,
-        mcp,
+    AgentChanges { hooks, mods, mcp }
+}
+
+/// What `plan` changes of Atuin's mod, as far as `scope` reaches, once `hooks` change. The mod
+/// goes only in an agent with Atuin's hooks, and comes out with them.
+///
+/// Setting up the mod puts it in each agent with the hooks, again in one that has it, which is how
+/// a newer build of it gets there. A run that leaves the mod as it is puts it only in the agents
+/// it hooks, and only while the mod is on. A build without the mod still takes it out when asked
+/// to.
+#[cfg(feature = "ai")]
+fn mod_changes(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    hooks: Option<&Changes<AnyHarness>>,
+) -> Changes<AnyHarness> {
+    let is_in =
+        |agents: &[AnyHarness], agent: &AnyHarness| agents.iter().any(|a| a.name() == agent.name());
+    let (hooked_now, unhooked) =
+        hooks.map_or((&[][..], &[][..]), |hooks| (&hooks.add[..], &hooks.remove[..]));
+    let kept = found
+        .hooked_agents()
+        .into_iter()
+        .filter(|agent| !is_in(unhooked, agent) && !is_in(hooked_now, agent));
+    let hooked: Vec<_> = hooked_now.iter().copied().chain(kept).collect();
+    let installs = plan.ask::<Mods>().is_some();
+    let on = installs && plan.mods.0;
+    let named = scope.flagged::<plan::Agents>().map(|agents| agents.0);
+    let sets = |agent: &AnyHarness| {
+        scope.covers::<Mods>()
+            && (installs || !plan.mods.0)
+            && named.as_deref().is_none_or(|named| is_in(named, agent))
+    };
+    let has = |agent: &AnyHarness| is_in(&hooked, agent) && (on || !sets(agent));
+    Changes {
+        add: hooked
+            .iter()
+            .filter(|agent| on && (sets(agent) || is_in(hooked_now, agent)))
+            .copied()
+            .collect(),
+        remove: found.plugin_agents().into_iter().filter(|agent| !has(agent)).collect(),
     }
 }
 
-/// Install the hooks of the agents `changes` adds, and take out those of the agents it removes.
-/// Atuin's plugin comes out of the agents that `plugins` says lose it with their hooks.
+/// Install Atuin's mod in the agents `changes` adds, and take it out of those it removes.
 #[cfg(feature = "ai")]
-async fn hook_agents(changes: &Changes<AnyHarness>, plugins: &PluginChanges, tx: &Updates) {
-    let unplug = plugins.changes(HubChange::untouched()).remove;
-    if changes.add.is_empty() && changes.remove.is_empty() && unplug.is_empty() {
+async fn change_mods(changes: &Changes<AnyHarness>, tx: &Updates) {
+    if changes.add.is_empty() && changes.remove.is_empty() {
         return;
     }
-    send(tx, Step::AgentHooks, Status::Running("Recording what your agents run".into()));
-    let (mut hooked, mut unhooked, mut restart) = (Vec::new(), Vec::new(), Vec::new());
-    let mut unload = Vec::new();
-    let (mut failed, mut stuck) = (Vec::new(), Vec::new());
-    for &agent in &changes.add {
-        match agent.install_hooks().await {
-            Ok(_) | Err(InstallHookError::AlreadyInstalled) => {
-                hooked.push(agent.display_name());
-                if loads_hooks_on_restart(agent) {
-                    restart.push(agent.display_name());
-                }
-            }
-            Err(InstallHookError::Unsupported) => {}
-            Err(e) => failed.push(format!("{} ({e})", agent.display_name())),
-        }
-    }
-    for &agent in &changes.remove {
-        match agent.uninstall_hooks().await {
-            Ok(true) => {
-                unhooked.push(agent.display_name());
-                if loads_hooks_on_restart(agent) {
-                    unload.push(agent.display_name());
-                }
-            }
-            Ok(false) => {}
-            Err(e) => stuck.push(format!("{} ({e})", agent.display_name())),
-        }
-    }
-    let mut done = Vec::new();
-    if !hooked.is_empty() {
-        done.push(format!("recording commands from {}", join_with_and(&hooked)));
-    }
-    if !restart.is_empty() {
-        done.push(format!("restart {} to load the hooks", join_with_and(&restart)));
-    }
-    if !unhooked.is_empty() {
-        done.push(format!("took the hooks out of {}", join_with_and(&unhooked)));
-    }
-    if !unload.is_empty() {
-        done.push(format!("restart {} to stop recording there", join_with_and(&unload)));
-    }
-    let mut failures = Vec::new();
-    if !failed.is_empty() {
-        failures.push(format!("couldn't hook into {}", failed.join(", ")));
-    }
-    if !stuck.is_empty() {
-        failures.push(format!("couldn't take the hooks out of {}", stuck.join(", ")));
-    }
-    uninstall_plugins(&unplug, &mut done, &mut failures).await;
+    send(tx, Step::Mods, Status::Running("Updating Atuin's mod in your agents".into()));
+    let (mut done, mut failures) = (Vec::new(), Vec::new());
     #[cfg(feature = "ai-harness")]
-    {
-        let waiting: Vec<_> = plugins.waiting().iter().map(Harness::display_name).collect();
-        if !waiting.is_empty() {
-            let waiting = join_with_and(&waiting);
-            done.push(format!("run `atuin setup --hub` to give {waiting} Atuin's plugin"));
-        }
-    }
+    install_plugins(&changes.add, &mut done, &mut failures).await;
+    uninstall_plugins(&changes.remove, &mut done, &mut failures).await;
     if let Some(status) = summary(done, failures) {
-        send(tx, Step::AgentHooks, status);
+        send(tx, Step::Mods, status);
     }
 }
 
-/// Atuin's plugin for the agents, as `build.rs` built it.
+/// Atuin's mod for the agents, as `build.rs` built it.
 #[cfg(feature = "ai-harness")]
 static PLUGIN: Plugin = include!(concat!(env!("OUT_DIR"), "/ai_harness.rs"));
 
-/// Install Atuin's plugin in each of `agents` it has a build for, adding what that did to `done`
-/// and what it couldn't to `failures`.
+/// Install Atuin's mod in each of `agents` it has a build for, adding what that did to `done` and
+/// what it couldn't to `failures`.
 #[cfg(feature = "ai-harness")]
 async fn install_plugins(
     agents: &[AnyHarness],
@@ -1355,7 +1476,7 @@ async fn install_plugins(
         && let Ok(dir) = Plugin::dir()
     {
         done.push(format!(
-            "installed Atuin's plugin in {} from {}, for their next session",
+            "installed Atuin's mod in {} from {}, for their next session",
             join_with_and(&installed),
             dir.display_rich().tilde_me()
         ));
@@ -1370,13 +1491,13 @@ async fn install_plugins(
         );
     }
     if !failed.is_empty() {
-        failures.push(format!("couldn't install Atuin's plugin in {}", failed.join(", ")));
+        failures.push(format!("couldn't install Atuin's mod in {}", failed.join(", ")));
     }
 }
 
-/// Take Atuin's plugin out of each of `agents` that has it, adding what that did to `done` and
-/// what it couldn't to `failures`. A build that embeds no plugin still takes out one that an
-/// earlier build installed.
+/// Take Atuin's mod out of each of `agents` that has it, adding what that did to `done` and what
+/// it couldn't to `failures`. A build that embeds no mod still takes out one that an earlier build
+/// installed.
 #[cfg(feature = "ai")]
 async fn uninstall_plugins(
     agents: &[AnyHarness],
@@ -1395,22 +1516,11 @@ async fn uninstall_plugins(
         }
     }
     if !removed.is_empty() {
-        done.push(format!("took Atuin's plugin out of {}", join_with_and(&removed)));
+        done.push(format!("took Atuin's mod out of {}", join_with_and(&removed)));
     }
     if !stuck.is_empty() {
-        failures.push(format!("couldn't take Atuin's plugin out of {}", stuck.join(", ")));
+        failures.push(format!("couldn't take Atuin's mod out of {}", stuck.join(", ")));
     }
-}
-
-/// Whether `agent` loads new hooks only once restarted, and keeps those it loaded until then:
-/// those that load them as extensions, and Kiro, which reads them as a session starts. The rest
-/// read them on their next run.
-#[cfg(feature = "ai")]
-const fn loads_hooks_on_restart(agent: AnyHarness) -> bool {
-    matches!(
-        agent,
-        AnyHarness::Amp(_) | AnyHarness::Kiro(_) | AnyHarness::Opencode(_) | AnyHarness::Pi(_)
-    )
 }
 
 /// Turn output capture `on` or off for the daemon, which reads it only as it starts.
@@ -1470,12 +1580,15 @@ const fn daemon_running(_: &Settings) -> bool {
     false
 }
 
-/// Whether `plan` turns on the daemon, or thread capture, as far as `scope` reaches, so the daemon
-/// starts now. Left for the shell to start, it wouldn't without shell history.
+/// Whether `plan` turns on the daemon, thread capture, or desktop capture, as far as `scope`
+/// reaches, so the daemon starts now. Left for the shell to start, the daemon wouldn't start
+/// without shell history.
 fn wakes_daemon(plan: &Plan, found: &Found, scope: Scope<'_>) -> bool {
     let daemon = scope.covers::<Daemon>() && !found.daemon;
     let threads = scope.covers::<Threads>() && plan.threads.0 && !found.threads;
-    plan.daemon.0 && (daemon || threads)
+    let desktop =
+        scope.covers::<DesktopCapture>() && plan.desktop_capture.0 && !found.desktop_capture;
+    plan.daemon.0 && (daemon || threads || desktop)
 }
 
 /// Start the daemon, quietly, unless something else manages it: one without `autostart`.
@@ -1493,9 +1606,11 @@ async fn start_daemon(settings: &Settings, tx: &Updates) {
     drop(quiet);
     let status = match started {
         Ok(_) => Status::Done("Started the daemon".into()),
-        Err(e) => {
-            Status::Failed(format!("Couldn't start the daemon ({e:#}): run `atuin daemon start`"))
-        }
+        // `atuin daemon start` would meet the same refusal.
+        Err(e) => Status::Failed(e.other_program().map_or_else(
+            || format!("Couldn't start the daemon ({e:#}): run `atuin daemon start`"),
+            |refusal| format!("Couldn't start the daemon: {refusal}"),
+        )),
     };
     send(tx, Step::Daemon, status);
 }
@@ -1534,22 +1649,45 @@ async fn stop_daemon(_: &Settings, tx: &Updates) {
     send(tx, Step::Daemon, Status::Done("Turned the daemon off".into()));
 }
 
-/// Connect the agents `changes` adds to Atuin's MCP server, and disconnect those it removes.
+/// Connect the agents that `changes` adds to Atuin's MCP server, and disconnect the agents that
+/// `changes` removes.
 #[cfg(feature = "ai")]
-async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
+async fn connect_agents(changes: &Changes<AnyHarness>, found: &Found, tx: &Updates) {
+    use std::fmt::Write as _;
+
+    let write_failed = |failed: &mut String, args: std::fmt::Arguments<'_>| {
+        let sep = if failed.is_empty() {
+            "couldn't connect "
+        } else {
+            ", "
+        };
+        let _ = write!(failed, "{sep}{args}");
+    };
+
     let now = SystemTime::now();
     let pool = BlockingPool::new(NonZeroUsize::MIN);
     let mut connected = Vec::new();
-    let mut failed = Vec::new();
+    let mut failed = String::new();
     let mut connect = Vec::new();
     for &agent in &changes.add {
-        match McpAction::for_agent(agent, now, &pool).await {
+        match McpAction::for_agent(agent, found.mcp_entry(agent), now, &pool).await {
             McpAction::Connect => connect.push(agent),
-            McpAction::ReportMissing { command, ago } => failed.push(format!(
-                "{} (`{command}` isn't on your PATH, though it was used here {})",
-                agent.display_name(),
-                ago.display().days_ago(),
-            )),
+            McpAction::ReportStale { command } => write_failed(
+                &mut failed,
+                format_args!(
+                    "{} (`{command}` isn't in your PATH, so its Atuin MCP server may still run \
+                     another `atuin`: run setup again where `{command}` is in your PATH)",
+                    agent.display_name(),
+                ),
+            ),
+            McpAction::ReportMissing { command, ago } => write_failed(
+                &mut failed,
+                format_args!(
+                    "{} (`{command}` isn't in your PATH, though it was used here {})",
+                    agent.display_name(),
+                    ago.display().days_ago(),
+                ),
+            ),
             McpAction::Skip => {}
         }
     }
@@ -1562,15 +1700,23 @@ async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
     for agent in &connect {
         match agent.install_mcp().await {
             Ok(()) => connected.push(agent.display_name()),
-            Err(e) => failed.push(format!("{} ({e})", agent.display_name())),
+            Err(e) => write_failed(&mut failed, format_args!("{} ({e})", agent.display_name())),
         }
     }
-    let (mut disconnected, mut stuck) = (Vec::new(), Vec::new());
+    let mut disconnected = Vec::new();
+    let mut stuck = String::new();
     for agent in &changes.remove {
         match agent.uninstall_mcp().await {
             Ok(true) => disconnected.push(agent.display_name()),
             Ok(false) => {}
-            Err(e) => stuck.push(format!("{} ({e})", agent.display_name())),
+            Err(e) => {
+                let sep = if stuck.is_empty() {
+                    "couldn't disconnect "
+                } else {
+                    ", "
+                };
+                let _ = write!(stuck, "{sep}{} ({e})", agent.display_name());
+            }
         }
     }
     drop(quiet);
@@ -1586,10 +1732,10 @@ async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
     }
     let mut failures = Vec::new();
     if !failed.is_empty() {
-        failures.push(format!("couldn't connect {}", failed.join(", ")));
+        failures.push(failed);
     }
     if !stuck.is_empty() {
-        failures.push(format!("couldn't disconnect {}", stuck.join(", ")));
+        failures.push(stuck);
     }
     if let Some(status) = summary(done, failures) {
         send(tx, Step::Mcp, status);
@@ -1614,19 +1760,43 @@ const STILL_USED: Duration = Duration::from_hours(14 * 24);
 enum McpAction {
     /// Setup connects the agent.
     Connect,
-    /// Setup reports that the agent's command isn't on `PATH`. The agent was used here `ago`.
+    /// Setup reports that the agent's command isn't in `PATH`. The agent was used here `ago`.
     ReportMissing {
         command: &'static str,
         ago: Duration,
     },
-    /// Setup leaves the agent alone and doesn't mention it. The agent's command isn't on `PATH`,
+    /// Setup reports that the agent's command isn't in `PATH`, so setup can't update the agent's
+    /// existing Atuin MCP server.
+    ///
+    /// That MCP server entry may still run another `atuin` binary, or that binary may no longer
+    /// exist. Setup chooses this action when the agent was used here recently.
+    ReportStale {
+        command: &'static str,
+    },
+    /// Setup leaves the agent alone and doesn't mention it. The agent's command isn't in `PATH`,
     /// and the agent hasn't been used here recently.
     Skip,
 }
 
+/// Whether an agent's configuration already holds Atuin's MCP server.
+#[cfg(feature = "ai")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpEntry {
+    Present,
+    Absent,
+}
+
 #[cfg(feature = "ai")]
 impl McpAction {
-    async fn for_agent(agent: AnyHarness, now: SystemTime, pool: &BlockingPool) -> Self {
+    /// Returns the action for `agent`.
+    ///
+    /// `entry` indicates whether `agent`'s configuration already has Atuin's MCP server.
+    async fn for_agent(
+        agent: AnyHarness,
+        entry: McpEntry,
+        now: SystemTime,
+        pool: &BlockingPool,
+    ) -> Self {
         let Some(command) = agent.mcp_program() else {
             return Self::Connect;
         };
@@ -1637,18 +1807,22 @@ impl McpAction {
         let last_active = tokio::task::spawn_blocking(move || sessions?.last_active());
         let last_active = last_active.await.ok().flatten();
         // A session with a timestamp in the future counts as brand new.
-        Self::without_command(
-            command,
-            last_active.map(|at| now.duration_since(at).unwrap_or_default()),
-        )
+        let ago = last_active.map(|at| now.duration_since(at).unwrap_or_default());
+        Self::without_command(command, entry, ago)
     }
 
-    /// The action for an agent whose `command` isn't on `PATH`. The agent was last used here
-    /// `ago`.
-    fn without_command(command: &'static str, ago: Option<Duration>) -> Self {
-        match ago {
-            Some(ago) if ago < STILL_USED => Self::ReportMissing { command, ago },
-            _ => Self::Skip,
+    /// Returns the action for an agent whose `command` isn't in `PATH`.
+    ///
+    /// `entry` indicates whether the agent's configuration already has Atuin's MCP server. `ago`
+    /// is how long ago the agent was last used here, or `None` if the agent doesn't have any
+    /// sessions here.
+    fn without_command(command: &'static str, entry: McpEntry, ago: Option<Duration>) -> Self {
+        let Some(ago) = ago.filter(|&ago| ago < STILL_USED) else {
+            return Self::Skip;
+        };
+        match entry {
+            McpEntry::Present => Self::ReportStale { command },
+            McpEntry::Absent => Self::ReportMissing { command, ago },
         }
     }
 }
@@ -1803,7 +1977,8 @@ async fn sync(
         // sync would fail on every run.
         sign_out().await;
         let later = "Sync is off until you have your key: run `atuin key` on a machine that \
-                     syncs, then `atuin login` here";
+                     syncs, then `atuin login` here. If no machine has your key anymore, `atuin \
+                     login --reset-store` starts over with this machine's key";
         send(tx, Step::Sync, Status::Done(later.into()));
         return SignedIn::No;
     };
@@ -1967,7 +2142,7 @@ async fn shell_history() -> Option<(&'static str, usize)> {
 }
 
 /// The agents on this machine, with the threads each has here: those that have kept any, and
-/// those on `PATH`.
+/// those in `PATH`.
 #[cfg(feature = "ai")]
 async fn detect_agents() -> Vec<(AnyHarness, u64)> {
     use futures_util::StreamExt;
@@ -2022,10 +2197,27 @@ async fn threads_here(_: &Settings) -> usize {
     0
 }
 
-/// The threads setup just imported, newest first, for the summary.
+/// The threads that setup just imported, for the summary.
 #[cfg(all(feature = "ai", feature = "daemon"))]
-async fn latest_threads(settings: &Settings) -> Vec<atuin_ai::commands::Recent> {
-    atuin_ai::commands::recent(settings, 3).await.unwrap_or_default()
+async fn latest_threads(settings: &Settings) -> atuin_ai::commands::RecentThreads {
+    atuin_ai::commands::recent(settings, 3)
+        .await
+        .unwrap_or(atuin_ai::commands::RecentThreads::Found(Vec::new()))
+}
+
+/// The line that setup shows when it is waiting for the daemon to rebuild its threads index,
+/// from the rebuild's progress: records replayed, and roughly how many there are to replay.
+#[cfg(all(feature = "ai", feature = "daemon"))]
+fn rebuild_wait((replayed, pending): (u64, u64)) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        f.write_str("Waiting for Atuin to rebuild its threads index")?;
+        if pending == 0 {
+            return Ok(());
+        }
+        // `pending` is an estimate, so `replayed` can exceed it.
+        let replayed = replayed.min(pending);
+        write!(f, " ({} of {} records)", count(replayed), count(pending))
+    })
 }
 
 /// A key or command that the summary suggests trying, and what it does.
@@ -2092,7 +2284,19 @@ async fn print_summary(plan: &Plan, found: &Found, scope: Scope<'_>, steps: &[(S
     if plan.threads.0
         && let Ok(settings) = Settings::new()
     {
-        let latest = latest_threads(&settings).await;
+        let latest = match latest_threads(&settings).await {
+            atuin_ai::commands::RecentThreads::Rebuilding => {
+                println!();
+                println!(
+                    "  {}",
+                    "Atuin is rebuilding its threads index in the background. Run `atuin resume` \
+                     to see your threads once the rebuild finishes."
+                        .dimmed()
+                );
+                Vec::new()
+            }
+            atuin_ai::commands::RecentThreads::Found(latest) => latest,
+        };
         if !latest.is_empty() {
             println!();
             println!("  {}", "Your latest threads".bold());
@@ -2204,9 +2408,9 @@ fn sets_daemon_enabled(text: &str) -> bool {
 async fn connections() -> Vec<(AnyHarness, Connection)> {
     let mut connections = Vec::new();
     for &agent in AnyHarness::all() {
-        let hooks = agent.has_hooks().await.unwrap_or_else(|err| {
+        let hooks = agent.hooks().await.unwrap_or_else(|err| {
             tracing::debug!(?err, agent = agent.name(), "can't tell whether its hooks run atuin");
-            false
+            HookSet::NONE
         });
         let mcp = agent.has_mcp().await.unwrap_or_else(|err| {
             tracing::debug!(?err, agent = agent.name(), "can't tell whether it has atuin's mcp");
@@ -2218,7 +2422,7 @@ async fn connections() -> Vec<(AnyHarness, Connection)> {
                 false
             })
         });
-        if hooks || mcp || plugin {
+        if !hooks.is_empty() || mcp || plugin {
             let connection = Connection { hooks, mcp, plugin };
             connections.push((agent, connection));
         }
@@ -2303,28 +2507,66 @@ mod tests {
 
     use super::*;
 
-    const DAY: Duration = Duration::from_hours(24);
+    #[cfg(feature = "ai")]
     const JUST_INSIDE: Duration = STILL_USED.saturating_sub(Duration::from_secs(1));
 
+    #[cfg(feature = "ai")]
     #[rstest]
-    #[case::today(Some(Duration::ZERO), reported(Duration::ZERO))]
-    #[case::last_week(Some(7 * DAY), reported(7 * DAY))]
-    #[case::just_inside(Some(JUST_INSIDE), reported(JUST_INSIDE))]
-    #[case::just_outside(Some(STILL_USED), McpAction::Skip)]
-    #[case::months_ago(Some(90 * DAY), McpAction::Skip)]
-    #[case::no_sessions(None, McpAction::Skip)]
-    fn a_missing_agent_is_mentioned_only_while_still_used(
-        #[case] ago: Option<Duration>,
+    #[case::absent_just_inside(
+        McpEntry::Absent,
+        JUST_INSIDE,
+        McpAction::ReportMissing { command: "claude", ago: JUST_INSIDE }
+    )]
+    #[case::present_just_inside(
+        McpEntry::Present,
+        JUST_INSIDE,
+        McpAction::ReportStale { command: "claude" }
+    )]
+    fn missing_command_is_reported_when_still_used(
+        #[case] entry: McpEntry,
+        #[case] ago: Duration,
         #[case] expected: McpAction,
     ) {
-        assert_eq!(McpAction::without_command("grok", ago), expected);
+        assert_eq!(McpAction::without_command("claude", entry, Some(ago)), expected);
     }
 
-    const fn reported(ago: Duration) -> McpAction {
-        McpAction::ReportMissing {
-            command: "grok",
-            ago,
-        }
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[case::absent_at_the_limit(McpEntry::Absent, Some(STILL_USED))]
+    #[case::present_never_used(McpEntry::Present, None)]
+    fn missing_command_is_skipped_when_not_recently_used(
+        #[case] entry: McpEntry,
+        #[case] ago: Option<Duration>,
+    ) {
+        assert_eq!(McpAction::without_command("claude", entry, ago), McpAction::Skip);
+    }
+
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn found_mcp_entry_reflects_detected_connections(mut found: Found) {
+        use atuin_common::harnesstools::ccode::Ccode;
+        use atuin_common::harnesstools::codex::Codex;
+        use atuin_common::harnesstools::grok::Grok;
+
+        let claude = AnyHarness::ClaudeCode(Ccode);
+        let codex = AnyHarness::Codex(Codex);
+        let grok = AnyHarness::Grok(Grok);
+        found.connections = vec![
+            (claude, Connection {
+                hooks: HookSet::NONE,
+                mcp: true,
+                plugin: false,
+            }),
+            (codex, Connection {
+                hooks: HookSet::HISTORY,
+                mcp: false,
+                plugin: false,
+            }),
+        ];
+
+        assert_eq!(found.mcp_entry(claude), McpEntry::Present);
+        assert_eq!(found.mcp_entry(codex), McpEntry::Absent);
+        assert_eq!(found.mcp_entry(grok), McpEntry::Absent);
     }
 
     #[rstest]
@@ -2335,6 +2577,17 @@ mod tests {
     #[case(1_234_567, "1,234,567")]
     fn counts_have_thousands_separators(#[case] n: u64, #[case] expected: &str) {
         assert_eq!(count(n), expected);
+    }
+
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[rstest]
+    #[case::unknown_total((0, 0), "")]
+    #[case::started((0, 197_308), " (0 of 197,308 records)")]
+    #[case::partway((1500, 4000), " (1,500 of 4,000 records)")]
+    #[case::past_estimate((4100, 4000), " (4,000 of 4,000 records)")]
+    fn rebuild_progress_reads_as_text(#[case] progress: (u64, u64), #[case] counts: &str) {
+        let expected = format!("Waiting for Atuin to rebuild its threads index{counts}");
+        assert_eq!(rebuild_wait(progress).to_string(), expected);
     }
 
     #[rstest]
@@ -2393,6 +2646,33 @@ mod tests {
         assert_eq!((changes.add.as_slice(), changes.remove.as_slice()), expected);
     }
 
+    /// An agent with the prompt hook alone isn't connected to Atuin, so the plan starts from the
+    /// agents found here.
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[rstest]
+    fn the_prompt_hook_alone_leaves_an_agent_unconnected(mut found: Found) {
+        let codex = AnyHarness::Codex(atuin_common::harnesstools::codex::Codex);
+        let prompt_only = Connection {
+            hooks: HookSet::PROMPT,
+            ..Connection::default()
+        };
+        found.connections = vec![(codex, prompt_only)];
+        let asks = Asks {
+            agents: true,
+            hub: false,
+            searchable: false,
+            unhooks: false,
+            removes_desktop_capture: false,
+            away_from_screen: false,
+        };
+
+        let here = Plan::from_current_state(&found, asks);
+
+        assert!(!found.any_connected());
+        let names: Vec<_> = here.agents.0.iter().map(Harness::name).collect();
+        assert_eq!(names, ["claude-code"]);
+    }
+
     /// What Atuin is in shows on the screen as it is, and stays so but for its MCP server, which
     /// comes with each agent connected.
     #[cfg(all(feature = "ai", feature = "daemon"))]
@@ -2400,7 +2680,7 @@ mod tests {
     fn the_agents_start_from_what_atuin_is_in(mut found: Found) {
         let codex = AnyHarness::Codex(atuin_common::harnesstools::codex::Codex);
         let hooks_only = Connection {
-            hooks: true,
+            hooks: HookSet::HISTORY,
             ..Connection::default()
         };
         found.connections = vec![(codex, hooks_only)];
@@ -2409,13 +2689,15 @@ mod tests {
             hub: false,
             searchable: false,
             unhooks: false,
+            removes_desktop_capture: false,
+            away_from_screen: false,
         };
         let here = Plan::from_current_state(&found, asks);
         let names = |plan: &Plan| plan.agents.0.iter().map(Harness::name).collect::<Vec<_>>();
         assert_eq!(names(&here), ["codex"]);
         assert_eq!((here.agent_history, here.mcp), (AgentHistory(true), Mcp(false)));
 
-        let proposed = here.proposal(&found, false);
+        let proposed = here.proposal(&found, Confirm::Ask);
         assert_eq!(names(&proposed), ["codex"]);
         assert_eq!((proposed.agent_history, proposed.mcp), (AgentHistory(true), Mcp(true)));
     }
@@ -2544,7 +2826,7 @@ mod tests {
         found.keys = inits.flags.chosen(settings);
         found.threads = settings.threads.enabled;
         let cmd = setup(args);
-        let plan = cmd.plan(found, true).unwrap().effective();
+        let plan = cmd.plan(found, Confirm::Yes).unwrap().effective();
         let mut changed = false;
         for (key, value) in config_changes(&plan, found, cmd.scope(), settings) {
             let value = value.as_bool();
@@ -2703,7 +2985,7 @@ mod tests {
     }
 
     #[fixture]
-    fn found() -> Found {
+    pub(super) fn found() -> Found {
         Found {
             history: Some(("zsh", 48210)),
             imported: 0,
@@ -2718,9 +3000,12 @@ mod tests {
                 ai_resume: true,
             },
             flags_movable: true,
-            keys_set_by_env: KeySet::empty(),
+            keys_set_by_env: KeySet::new(),
             threads: false,
             output: false,
+            desktop_capture: false,
+            desktop_apps: DesktopApps::All,
+            desktop_listed_apps: ListedApps::Empty,
             saves_output: false,
             daemon: false,
             daemon_running: false,
@@ -2736,7 +3021,7 @@ mod tests {
     }
 
     /// `atuin setup` with `args`.
-    fn setup(args: &[&str]) -> Cmd {
+    pub(super) fn setup(args: &[&str]) -> Cmd {
         Cmd::parse_from(std::iter::once("setup").chain(args.iter().copied()))
     }
 
@@ -2823,16 +3108,20 @@ mod tests {
     #[rstest]
     fn flags_turn_choices_off(found: Found) {
         let flags = ["--no-agent-history", "--no-up-arrow", "--no-mcp", "--sync", "off"];
-        assert_eq!(setup(&flags).plan(&found, false).unwrap(), Plan {
+        assert_eq!(setup(&flags).plan_at_screen(&found, Confirm::Ask).unwrap(), Plan {
             asks: Asks {
                 agents: true,
                 hub: false,
                 searchable: false,
                 unhooks: false,
+                removes_desktop_capture: false,
+                away_from_screen: false,
             },
             shell: ShellHistory(true),
             shells: plan::Shells(vec![Shell::Zsh, Shell::Bash]),
             output: OutputCapture(false),
+            desktop_capture: DesktopCapture(false),
+            desktop_apps: DesktopApps::All,
             threads: Threads(THREADS),
             agent_history: AgentHistory(false),
             agents: plan::Agents(found.agents()),
@@ -2840,6 +3129,7 @@ mod tests {
             up_arrow: UpArrow(false),
             ai_resume: AiResume(true),
             mcp: Mcp(false),
+            mods: plan::Mods(THREADS),
             daemon: Daemon(true),
             sync: Sync::Off(OffBecause::Chosen),
             sync_mode: SyncModeChoice(SyncMode::Full),
@@ -2877,6 +3167,15 @@ mod tests {
         assert!(help.contains("--no-up-arrow"), "{help}");
     }
 
+    /// Help lists desktop capture's flags only in a build that can capture the desktop.
+    #[rstest]
+    fn help_lists_desktop_capture_only_where_it_is_built(
+        #[values("--desktop-capture", "--no-desktop-capture", "--desktop-apps")] flag: &str,
+    ) {
+        let help = <Cmd as clap::CommandFactory>::command().render_long_help().to_string();
+        assert_eq!(help.contains(flag), DESKTOP_CAPTURE, "{help}");
+    }
+
     #[rstest]
     #[case::ctrl_r(&["--no-shell-history", "--ctrl-r"], "`--ctrl-r` needs shell history: `--shell-history`")]
     #[case::up_arrow(&["--no-shell-history", "--up-arrow"], "`--up-arrow` needs shell history: `--shell-history`")]
@@ -2891,6 +3190,20 @@ mod tests {
     #[cfg_attr(
         all(feature = "ai", feature = "daemon"),
         case::threads(&["--no-daemon", "--threads"], "`--threads` needs the daemon: `--daemon`")
+    )]
+    #[cfg_attr(
+        all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")),
+        case::desktop_capture(
+            &["--no-daemon", "--desktop-capture"],
+            "`--desktop-capture` needs the daemon: `--daemon`",
+        )
+    )]
+    #[cfg_attr(
+        all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")),
+        case::desktop_apps(
+            &["--desktop-apps", "all"],
+            "`--desktop-apps all` needs desktop capture: `--desktop-capture`",
+        )
     )]
     #[cfg_attr(
         feature = "octavo",
@@ -2911,7 +3224,13 @@ mod tests {
         all(feature = "ai", feature = "daemon"),
         case::mcp(
             &["--no-shell-history", "--no-threads", "--no-agent-history", "--mcp"],
-            "`--mcp` needs history or threads to search: `--shell-history`, `--agent-history` or `--threads`",
+            if DESKTOP_CAPTURE {
+                "`--mcp` needs history, threads, or desktop capture to search: `--shell-history`, \
+                 `--agent-history`, `--threads`, or `--desktop-capture`"
+            } else {
+                "`--mcp` needs history or threads to search: `--shell-history`, `--agent-history` \
+                 or `--threads`"
+            },
         )
     )]
     #[cfg_attr(feature = "octavo", case::backfill(&["--backfill"], "`--backfill` can't be on here: setup asks about Atuin Hub only with `--hub`"))]
@@ -2927,7 +3246,7 @@ mod tests {
         #[case] args: &[&str],
         #[case] expected: &str,
     ) {
-        let error = setup(args).plan(&found, false).unwrap_err();
+        let error = setup(args).plan_at_screen(&found, Confirm::Ask).unwrap_err();
         assert_eq!(error.to_string(), expected);
     }
 
@@ -2943,7 +3262,28 @@ mod tests {
     ) {
         (found.imported, found.threads_here) = (imported, threads);
         let args = ["--no-shell-history", "--no-threads", "--no-agent-history", "--mcp"];
-        assert_eq!(setup(&args).plan(&found, false).unwrap().mcp, Mcp(true));
+        assert_eq!(setup(&args).plan_at_screen(&found, Confirm::Ask).unwrap().mcp, Mcp(true));
+    }
+
+    /// MCP is allowed when desktop capture is the only enabled capture source.
+    #[cfg(all(
+        feature = "ai",
+        feature = "daemon",
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[rstest]
+    fn mcp_searches_desktop_capture(found: Found) {
+        let args = [
+            "--no-shell-history",
+            "--no-threads",
+            "--no-agent-history",
+            "--desktop-capture",
+            "--daemon",
+            "--mcp",
+        ];
+        let plan = setup(&args).plan_at_screen(&found, Confirm::Ask).unwrap().effective();
+        assert_eq!((plan.desktop_capture, plan.mcp), (DesktopCapture(true), Mcp(true)));
     }
 
     #[rstest]
@@ -2954,9 +3294,9 @@ mod tests {
         } else {
             "`--mcp` can't be on here: this atuin was built without agent support"
         };
-        let error = setup(&["--mcp"]).plan(&found, false).unwrap_err();
+        let error = setup(&["--mcp"]).plan_at_screen(&found, Confirm::Ask).unwrap_err();
         assert_eq!(error.to_string(), expected);
-        assert!(setup(&["--no-mcp"]).plan(&found, false).is_ok());
+        assert!(setup(&["--no-mcp"]).plan_at_screen(&found, Confirm::Ask).is_ok());
     }
 
     /// `--only` changes what its flags name and nothing else, as the commands it replaced did.
@@ -2970,8 +3310,12 @@ mod tests {
             hub: false,
             searchable: false,
             unhooks: false,
+            removes_desktop_capture: false,
+            away_from_screen: false,
         });
-        let plan = setup(&["--only", "--mcp", "--no-threads"]).plan(&found, true).unwrap();
+        let plan = setup(&["--only", "--mcp", "--no-threads"])
+            .plan_at_screen(&found, Confirm::Yes)
+            .unwrap();
         assert_eq!(plan, Plan {
             mcp: Mcp(true),
             threads: Threads(false),
@@ -2982,7 +3326,7 @@ mod tests {
     /// What `atuin setup <args>` writes, against a config that reads as `settings`.
     fn changes(found: &Found, settings: &Settings, args: &[&str]) -> Vec<(&'static str, String)> {
         let cmd = setup(args);
-        let plan = cmd.plan(found, true).unwrap().effective();
+        let plan = cmd.plan_at_screen(found, Confirm::Yes).unwrap().effective();
         let changes = config_changes(&plan, found, cmd.scope(), settings);
         changes.into_iter().map(|(key, value)| (key, value.to_string().trim().to_owned())).collect()
     }
@@ -2991,6 +3335,15 @@ mod tests {
     fn daemon_on(found: &mut Found, settings: &mut Settings) {
         found.daemon = true;
         settings.daemon.enabled = true;
+    }
+
+    /// Turns desktop capture on, here and in its config, capturing `apps`.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    fn desktop_on(found: &mut Found, settings: &mut Settings, apps: atuin_client::settings::Apps) {
+        found.desktop_capture = true;
+        settings.desktop_capture.enabled = true;
+        settings.desktop_capture.apps = apps;
+        found.desktop_apps = desktop::found(settings).apps;
     }
 
     #[rstest]
@@ -3007,6 +3360,48 @@ mod tests {
         ("daemon.autostart", "false"),
         ("search_mode", "\"fuzzy\""),
     ])]
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_capture_on(&["--only", "--desktop-capture"], daemon_on, &[
+        ("desktop_capture.enabled", "true"),
+        ("desktop_capture.apps", "\"all\""),
+    ]))]
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_capture_on_in_a_full_setup(
+        &["--desktop-capture", "--no-threads"],
+        daemon_on,
+        &[
+            ("search_mode", "\"daemon-fuzzy\""),
+            ("desktop_capture.enabled", "true"),
+            ("desktop_capture.apps", "\"all\""),
+        ],
+    ))]
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_apps_all_as_capture_turns_on(
+        &["--only", "--desktop-capture", "--desktop-apps", "all"],
+        daemon_on,
+        &[("desktop_capture.enabled", "true"), ("desktop_capture.apps", "\"all\"")],
+    ))]
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_apps_keep_a_written_list(
+        &["--only", "--desktop-capture", "--desktop-apps", "listed"],
+        |found: &mut Found, settings: &mut Settings| {
+            daemon_on(found, settings);
+            desktop_on(found, settings, atuin_client::settings::Apps::Listed(vec!["firefox".to_owned()]));
+        },
+        &[],
+    ))]
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_apps_listed_instead_of_all(
+        &["--only", "--desktop-apps", "listed"],
+        |found: &mut Found, settings: &mut Settings| {
+            daemon_on(found, settings);
+            desktop_on(found, settings, atuin_client::settings::Apps::All);
+        },
+        &[("desktop_capture.apps", "[]")],
+    ))]
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_apps_left_when_capture_is_off(
+        &["--only", "--no-desktop-capture", "--desktop-apps", "listed"],
+        |found: &mut Found, settings: &mut Settings| {
+            daemon_on(found, settings);
+            desktop_on(found, settings, atuin_client::settings::Apps::All);
+        },
+        &[("desktop_capture.enabled", "false")],
+    ))]
     #[case::daemon_off_keeps_another_search(&["--only", "--no-daemon"], |found: &mut Found, settings: &mut Settings| {
         daemon_on(found, settings);
         settings.requested_search_mode = RequestedSearchMode::Prefix;
@@ -3050,12 +3445,12 @@ mod tests {
     #[case::key_from_a_variable(&["--only", "--up-arrow"], |found: &mut Found, _: &mut Settings| {
         found.inits = vec![Shell::Zsh];
         found.flags_movable = false;
-        found.keys_set_by_env = Key::UpArrow.into();
+        found.keys_set_by_env = KeySet::from([Key::UpArrow]);
     }, &[("bind_up_arrow", "true")])]
     #[case::key_from_a_variable_out_of_scope(&["--only", "--no-output-capture"], |found: &mut Found, _: &mut Settings| {
         found.inits = vec![Shell::Zsh];
         found.flags_movable = false;
-        found.keys_set_by_env = Key::UpArrow.into();
+        found.keys_set_by_env = KeySet::from([Key::UpArrow]);
     }, &[])]
     #[case::key(&["--only", "--no-up-arrow"], |found: &mut Found, _: &mut Settings| found.inits = vec![Shell::Zsh], &[
         ("bind_up_arrow", "false"),
@@ -3165,7 +3560,7 @@ mod tests {
     ) {
         (found.daemon, found.daemon_running) = (daemon, running);
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan_at_screen(&found, Confirm::Yes).unwrap().effective();
         assert_eq!(stops_daemon(&plan, &found, cmd.scope()), expected);
     }
 
@@ -3174,11 +3569,13 @@ mod tests {
     #[rstest]
     fn shells_named_narrow_unhooking(mut found: Found) {
         found.inits = vec![Shell::Zsh, Shell::Bash];
-        let plan = setup(&["--only", "--no-shell-history", "--shells", "bash"]).plan(&found, true);
+        let plan = setup(&["--only", "--no-shell-history", "--shells", "bash"])
+            .plan_at_screen(&found, Confirm::Yes);
         assert_eq!(plan.unwrap().effective().shells, plan::Shells(vec![Shell::Bash]));
 
         found.inits.clear();
-        let error = setup(&["--only", "--shells", "zsh"]).plan(&found, true).unwrap_err();
+        let error =
+            setup(&["--only", "--shells", "zsh"]).plan_at_screen(&found, Confirm::Yes).unwrap_err();
         assert_eq!(error.to_string(), "`--shells zsh` needs shell history: `--shell-history`");
     }
 
@@ -3190,6 +3587,7 @@ mod tests {
     #[cfg_attr(all(feature = "ai", feature = "daemon"), case::threads_on(&["--only", "--threads", "--daemon"], false, false, true))]
     #[cfg_attr(all(feature = "ai", feature = "daemon"), case::threads_on_already(&["--only", "--threads"], true, true, false))]
     #[cfg_attr(all(feature = "ai", feature = "daemon"), case::threads_with_daemon_on(&["--only", "--threads"], true, false, true))]
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_capture_on(&["--only", "--desktop-capture"], true, false, true))]
     #[case::daemon_off(&["--only", "--no-daemon"], true, false, false)]
     #[case::elsewhere(&["--only", "--no-up-arrow"], false, false, false)]
     fn the_daemon_wakes_for_what_needs_it(
@@ -3201,8 +3599,22 @@ mod tests {
     ) {
         (found.daemon, found.threads) = (daemon, threads);
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan_at_screen(&found, Confirm::Yes).unwrap().effective();
         assert_eq!(wakes_daemon(&plan, &found, cmd.scope()), expected);
+    }
+
+    #[cfg(feature = "desktop-capture")]
+    #[rstest]
+    #[case::done_and_done(Status::Done("A".into()), Status::Done("B c".into()), Status::Done("A; b c".into()))]
+    #[case::done_and_failed(Status::Done("A".into()), Status::Failed("B".into()), Status::Failed("A; b".into()))]
+    #[case::failed_and_done(Status::Failed("A".into()), Status::Done("B".into()), Status::Failed("A; b".into()))]
+    #[case::running_gives_way(Status::Running("A".into()), Status::Done("B".into()), Status::Done("B".into()))]
+    fn statuses_join_their_phrases(
+        #[case] earlier: Status,
+        #[case] later: Status,
+        #[case] expected: Status,
+    ) {
+        assert_eq!(earlier.and(later), expected);
     }
 
     /// With `--only`, agents named alone get each part as it's on, and named beside a part's
@@ -3222,8 +3634,11 @@ mod tests {
         use atuin_common::harnesstools::ccode::Ccode;
         use atuin_common::harnesstools::codex::Codex;
 
-        let with = |hooks, mcp| Connection {
-            hooks,
+        let with = |history, mcp| Connection {
+            hooks: HookSet {
+                history,
+                prompt: false,
+            },
             mcp,
             plugin: false,
         };
@@ -3232,7 +3647,7 @@ mod tests {
             (AnyHarness::Codex(Codex), with(false, true)),
         ];
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan_at_screen(&found, Confirm::Yes).unwrap().effective();
         let changes = agent_changes(&plan, &found, cmd.scope());
         let names = |agents: &[AnyHarness]| agents.iter().map(Harness::name).collect::<Vec<_>>();
         let names = |changes: Option<Changes<AnyHarness>>| {
@@ -3249,71 +3664,96 @@ mod tests {
     #[cfg(feature = "ai")]
     #[rstest]
     fn hookless_agents_are_left_out_of_hook_changes(mut found: Found) {
-        use atuin_common::harnesstools::antigravity::Antigravity;
+        use atuin_common::harnesstools::vibe::Vibe;
 
-        found.connections = vec![(AnyHarness::Antigravity(Antigravity), Connection {
-            hooks: false,
-            mcp: false,
-            plugin: false,
-        })];
+        let mcp_only = Connection {
+            mcp: true,
+            ..Connection::default()
+        };
+        found.connections = vec![(AnyHarness::Vibe(Vibe), mcp_only)];
         let cmd = setup(&["--only", "--agent-history", "--mcp"]);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
         let changes = agent_changes(&plan, &found, cmd.scope());
         let names = |c: Option<Changes<AnyHarness>>| {
             c.map(|c| c.add.iter().map(Harness::name).collect::<Vec<_>>())
         };
         assert_eq!(names(changes.hooks), Some(vec![]));
-        assert_eq!(names(changes.mcp), Some(vec!["antigravity"]));
+        assert_eq!(names(changes.mcp), Some(vec!["vibe"]));
     }
 
-    /// Only turning Atuin Hub on gives an agent Atuin's plugin, and only one with Atuin's hooks.
-    /// It goes with the hooks, and with Atuin Hub. Here Claude Code has both, Codex the hooks
-    /// alone, and Pi a plugin that outlived its hooks when its removal failed. `waiting` are the
-    /// agents setup says to run `atuin setup --hub` for.
-    #[cfg(feature = "ai-harness")]
+    /// Atuin's mod goes only in an agent with Atuin's hooks, and comes out with them. Here Claude
+    /// Code has the hooks, and the mod when `mods` is on, Codex the hooks alone, Pi a mod that
+    /// outlived its hooks when its removal failed, and opencode neither.
+    #[cfg(feature = "ai")]
     #[rstest]
-    #[case::hub_turned_on(false, &["--only", "--hub"], HubChange::TurnedOn, &["claude-code", "codex"], &["pi"], &[])]
-    #[case::hub_turned_on_again(true, &["--only", "--hub"], HubChange::TurnedOn, &["claude-code", "codex"], &["pi"], &[])]
-    #[case::hub_refused(false, &["--only", "--hub"], HubChange::Left, &[], &["pi"], &[])]
-    #[case::hooked_with_the_hub_on(true, &["--only", "--agent-history", "--agents", "codex"], HubChange::Left, &[], &["pi"], &["codex"])]
-    #[case::hooked_with_the_hub_off(false, &["--only", "--agent-history", "--agents", "codex"], HubChange::Left, &[], &["pi"], &[])]
-    #[case::hub_turned_off(true, &["--only", "--no-hub"], HubChange::TurnedOff, &[], &["claude-code", "pi"], &[])]
-    #[case::hooks_taken_out(true, &["--only", "--no-agent-history", "--agents", "claude-code"], HubChange::Left, &[], &["claude-code", "pi"], &[])]
-    #[case::hooked_by_a_build_without_the_hub(false, &["--only", "--agent-history", "--agents", "codex"], HubChange::Unknown, &[], &["pi"], &[])]
-    #[case::hooks_taken_out_by_a_build_without_the_hub(false, &["--only", "--no-agent-history", "--agents", "claude-code"], HubChange::Unknown, &[], &["claude-code", "pi"], &[])]
-    fn only_turning_the_hub_on_gives_an_agent_the_plugin(
+    #[cfg_attr(feature = "ai-harness", case::set_on(true, &["--only", "--mods"], Some((&["claude-code", "codex"][..], &["pi"][..]))))]
+    #[cfg_attr(feature = "ai-harness", case::set_on_where_off(false, &["--only", "--mods"], Some((&["claude-code", "codex"][..], &["pi"][..]))))]
+    #[cfg_attr(feature = "ai-harness", case::set_on_where_named(true, &["--only", "--mods", "--agents", "codex"], Some((&["codex"][..], &["pi"][..]))))]
+    // A build without the mod takes it out as well.
+    #[case::set_off(true, &["--only", "--no-mods"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::set_off_where_named(true, &["--only", "--no-mods", "--agents", "codex"], Some((&[][..], &["pi"][..])))]
+    #[cfg_attr(feature = "ai-harness", case::hooked_while_on(true, &["--only", "--agent-history", "--agents", "opencode"], Some((&["opencode"][..], &["pi"][..]))))]
+    #[case::hooked_while_off(false, &["--only", "--agent-history", "--agents", "opencode"], Some((&[][..], &["pi"][..])))]
+    #[case::hooks_taken_out(true, &["--only", "--no-agent-history", "--agents", "claude-code"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::all_off(true, &["--no-mods"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::elsewhere(true, &["--only", "--no-up-arrow"], None)]
+    fn the_mod_goes_with_the_hooks(
         mut found: Found,
-        #[case] hub: bool,
+        #[case] mods: bool,
         #[case] args: &[&str],
-        #[case] change: HubChange,
-        #[case] add: &[&str],
-        #[case] remove: &[&str],
-        #[case] waiting: &[&str],
+        #[case] expected: Option<(&[&str], &[&str])>,
     ) {
         use atuin_common::harnesstools::ccode::Ccode;
         use atuin_common::harnesstools::codex::Codex;
+        use atuin_common::harnesstools::opencode::Opencode;
         use atuin_common::harnesstools::pi::Pi;
 
-        let with = |hooks, plugin| Connection {
-            hooks,
+        let with = |history, plugin| Connection {
+            hooks: HookSet {
+                history,
+                prompt: false,
+            },
             mcp: false,
             plugin,
         };
         found.connections = vec![
-            (AnyHarness::ClaudeCode(Ccode), with(true, true)),
+            (AnyHarness::ClaudeCode(Ccode), with(true, mods)),
             (AnyHarness::Codex(Codex), with(true, false)),
             (AnyHarness::Pi(Pi::PI), with(false, true)),
         ];
-        (found.hub, found.daemon, found.signed_in) = (hub, true, true);
+        found.agents.push((AnyHarness::Opencode(Opencode), 0));
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
 
-        let plugins = agent_changes(&plan, &found, cmd.scope()).plugins;
+        let changes = agent_changes(&plan, &found, cmd.scope()).mods;
 
-        let changes = plugins.changes(change);
         let names = |agents: &[AnyHarness]| agents.iter().map(Harness::name).collect::<Vec<_>>();
-        assert_eq!((names(&changes.add), names(&changes.remove)), (add.to_vec(), remove.to_vec()));
-        assert_eq!(names(&plugins.waiting()), waiting);
+        let changes = changes.map(|changes| (names(&changes.add), names(&changes.remove)));
+        let expected = expected.map(|(add, remove)| (add.to_vec(), remove.to_vec()));
+        assert_eq!(changes, expected);
+    }
+
+    /// A fresh setup proposes Atuin's mod, and one in an agent already keeps it as it is.
+    #[cfg(feature = "ai-harness")]
+    #[rstest]
+    #[case::fresh(None, true)]
+    #[case::with_the_mod(Some(true), true)]
+    #[case::without_the_mod(Some(false), false)]
+    fn the_mod_is_proposed_where_atuin_is_new(
+        mut found: Found,
+        #[case] plugin: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        if let Some(plugin) = plugin {
+            let connection = Connection {
+                hooks: HookSet::HISTORY,
+                mcp: false,
+                plugin,
+            };
+            found.connections = vec![(found.agents[0].0, connection)];
+        }
+        let plan = setup(&[]).plan_at_screen(&found, Confirm::Yes).unwrap().effective();
+        assert_eq!(plan.mods, Mods(expected));
     }
 
     #[rstest]
@@ -3337,23 +3777,31 @@ mod tests {
         #[case] expected: bool,
     ) {
         found.daemon_off = daemon_off;
-        assert_eq!(setup(&[]).plan(&found, false).unwrap().daemon, Daemon(expected));
+        assert_eq!(
+            setup(&[]).plan_at_screen(&found, Confirm::Ask).unwrap().daemon,
+            Daemon(expected)
+        );
     }
 
     #[rstest]
-    #[case::asked(false, None, SyncChoice::Enabled, Sync::Cloud)]
-    #[case::not_asked(true, None, SyncChoice::Enabled, Sync::Off(OffBecause::NobodyToSignIn))]
-    #[case::their_server(false, Some("https://atuin.example.com"), SyncChoice::Enabled, Sync::Server("https://atuin.example.com".into()))]
-    #[case::turned_off(false, None, SyncChoice::Disabled, Sync::Off(OffBecause::Chosen))]
+    #[case::asked(Confirm::Ask, None, SyncChoice::Enabled, Sync::Cloud)]
+    #[case::not_asked(
+        Confirm::Yes,
+        None,
+        SyncChoice::Enabled,
+        Sync::Off(OffBecause::NobodyToSignIn)
+    )]
+    #[case::their_server(Confirm::Ask, Some("https://atuin.example.com"), SyncChoice::Enabled, Sync::Server("https://atuin.example.com".into()))]
+    #[case::turned_off(Confirm::Ask, None, SyncChoice::Disabled, Sync::Off(OffBecause::Chosen))]
     #[case::turned_off_with_their_server(
-        false,
+        Confirm::Ask,
         Some("https://atuin.example.com"),
         SyncChoice::Disabled,
         Sync::Off(OffBecause::Chosen)
     )]
     fn sync_without_the_flag(
         mut found: Found,
-        #[case] yes: bool,
+        #[case] confirm: Confirm,
         #[case] server: Option<&str>,
         #[case] sync_choice: SyncChoice,
         #[case] expected: Sync,
@@ -3363,17 +3811,20 @@ mod tests {
         // Without sync, there's nowhere to sync to.
         let expected = if cfg!(feature = "sync") {
             expected
-        } else if yes {
+        } else if confirm == Confirm::Yes {
             Sync::Off(OffBecause::NobodyToSignIn)
         } else {
             Sync::Off(OffBecause::Chosen)
         };
-        assert_eq!(setup(&[]).plan(&found, yes).unwrap().sync, expected);
+        assert_eq!(setup(&[]).plan_at_screen(&found, confirm).unwrap().sync, expected);
     }
 
     #[rstest]
-    fn sync_off_from_the_flag_is_chosen(found: Found, #[values(false, true)] yes: bool) {
-        let sync = setup(&["--sync", "off"]).plan(&found, yes).unwrap().sync;
+    fn sync_off_from_the_flag_is_chosen(
+        found: Found,
+        #[values(Confirm::Ask, Confirm::Yes)] confirm: Confirm,
+    ) {
+        let sync = setup(&["--sync", "off"]).plan_at_screen(&found, confirm).unwrap().sync;
         assert_eq!(sync, Sync::Off(OffBecause::Chosen));
     }
 
@@ -3382,15 +3833,14 @@ mod tests {
     #[case::their_server(Some("https://atuin.example.com"), Sync::Server("https://atuin.example.com".into()))]
     fn sync_stays_where_it_is_signed_in(
         mut found: Found,
-        #[values(false, true)] yes: bool,
-        #[values(SyncChoice::Enabled, SyncChoice::Disabled)] sync_choice: SyncChoice,
         #[case] server: Option<&str>,
         #[case] expected: Sync,
     ) {
         found.signed_in = true;
-        found.sync_choice = sync_choice;
+        // Without the sign-in, the disabled choice and `Confirm::Yes` would each turn sync off.
+        found.sync_choice = SyncChoice::Disabled;
         found.server = server.map(Into::into);
-        assert_eq!(setup(&[]).plan(&found, yes).unwrap().sync, expected);
+        assert_eq!(setup(&[]).plan_at_screen(&found, Confirm::Yes).unwrap().sync, expected);
     }
 
     #[rstest]
@@ -3408,7 +3858,7 @@ mod tests {
         if !agents {
             found.agents.clear();
         }
-        assert_eq!(setup(flags).plan(&found, false).unwrap().threads.0, expected);
+        assert_eq!(setup(flags).plan_at_screen(&found, Confirm::Ask).unwrap().threads.0, expected);
     }
 
     #[cfg(feature = "octavo")]
@@ -3424,7 +3874,10 @@ mod tests {
         #[case] expected: Option<Hub>,
     ) {
         found.signed_in = true;
-        assert_eq!(setup(flags).plan(&found, false).unwrap().effective().hub(), expected);
+        assert_eq!(
+            setup(flags).plan_at_screen(&found, Confirm::Ask).unwrap().effective().hub(),
+            expected
+        );
     }
 
     #[rstest]
@@ -3448,7 +3901,7 @@ mod tests {
         #[case] args: &[&str],
         #[case] expected: &[Shell],
     ) {
-        assert_eq!(setup(args).plan(&found, false).unwrap().shells.0, expected);
+        assert_eq!(setup(args).plan_at_screen(&found, Confirm::Ask).unwrap().shells.0, expected);
     }
 
     #[rstest]
@@ -3462,7 +3915,9 @@ mod tests {
     #[rstest]
     fn agents_are_those_the_flags_name(mut found: Found) {
         found.agents.clear();
-        let plan = setup(&["--agents", "codex", "--agent-history"]).plan(&found, false).unwrap();
+        let plan = setup(&["--agents", "codex", "--agent-history"])
+            .plan_at_screen(&found, Confirm::Ask)
+            .unwrap();
         let names: Vec<_> = plan.agents.0.iter().map(Harness::name).collect();
         assert_eq!((names, plan.agent_history), (vec!["codex"], AgentHistory(true)));
     }
@@ -3477,7 +3932,12 @@ mod tests {
     #[case::yes_upload(&["--yes", "--sync-mode", "upload"], SyncMode::Upload)]
     fn sync_mode_flag_sets_mode(found: Found, #[case] args: &[&str], #[case] expected: SyncMode) {
         let cmd = setup(args);
-        let plan = cmd.plan(&found, cmd.yes || cmd.only).unwrap().effective();
+        let confirm = if cmd.yes || cmd.only {
+            Confirm::Yes
+        } else {
+            Confirm::Ask
+        };
+        let plan = cmd.plan(&found, confirm).unwrap().effective();
         assert_eq!(plan.sync_mode, SyncModeChoice(expected));
     }
 
@@ -3485,7 +3945,7 @@ mod tests {
     #[rstest]
     fn config_changes_writes_sync_mode_when_changed(found: Found) {
         let cmd = setup(&["--only", "--sync-mode", "upload"]);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
         let settings = Settings::utc();
         let changes = config_changes(&plan, &found, cmd.scope(), &settings);
         let rendered: Vec<_> =

@@ -40,6 +40,7 @@ use atuin_client::ai_session::{HarnessKind, HarnessSession};
 use atuin_client::settings::Settings;
 use atuin_client::theme::{Meaning, Theme};
 use atuin_common::path::PathBufExt as _;
+use atuin_common::quote;
 use eyre::Result;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -637,7 +638,7 @@ fn start_fork(
 ) {
     if action == Pending::Copy {
         let id = row.atuin_id;
-        let pick = branch.map(|b| format!(" --branch {}", resumer::quote(&b.selector)));
+        let pick = branch.map(|b| format!(" --branch {}", quote::sh(&b.selector)));
         copy(state, &format!("atuin resume {id} --fork{}", pick.unwrap_or_default()));
         return;
     }
@@ -693,7 +694,7 @@ fn start_switch(
 ) {
     if action == Pending::Copy {
         let id = row.atuin_id;
-        let pick = resumer::quote(&branch.selector);
+        let pick = quote::sh(&branch.selector);
         copy(state, &format!("atuin resume {id} --switch --branch {pick}"));
         return;
     }
@@ -821,8 +822,17 @@ fn resume_line(row: &SessionRow, resume: &Resume) -> String {
     format!("atuin resume {}", row.atuin_id)
 }
 
-/// Put `line` on the clipboard, saying so in the status row (its first line, when it has more).
+/// Have the event loop put `line` on the clipboard before the next frame (see [`finish_copy`]).
 fn copy(state: &mut State, line: &str) {
+    state.copying = Some(line.to_owned());
+}
+
+/// Put the line that [`copy`] was given on the clipboard, saying so in the status row (its first
+/// line, when it has more).
+async fn finish_copy(state: &mut State) {
+    let Some(line) = state.copying.take() else {
+        return;
+    };
     let mut lines = line.lines();
     let first = lines.next().unwrap_or_default();
     let more = if lines.next().is_some() {
@@ -830,7 +840,7 @@ fn copy(state: &mut State, line: &str) {
     } else {
         ""
     };
-    state.status = Some(match set_clipboard(line) {
+    state.status = Some(match state.clipboard.copy(&line).await {
         Ok(()) => (format!("copied: {first}{more}"), Meaning::AlertInfo),
         Err(e) => (format!("copy failed: {e}"), Meaning::AlertError),
     });
@@ -907,6 +917,7 @@ impl Picker<'_> {
         // Frames left out in a row while input waits.
         let mut skipped = 0;
         let outcome = 'render: loop {
+            finish_copy(&mut state).await;
             state.settling =
                 state.selected().is_some_and(|row| !settle.ready(&row.handle, Instant::now()));
             // Keys come faster than frames on a slow terminal: catch up with them before
@@ -1059,29 +1070,6 @@ impl Picker<'_> {
         // finished does.
         Ok((outcome, note.or_else(|| state.note.take())))
     }
-}
-
-// arboard is a dependency only on these targets.
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn set_clipboard(s: &str) -> Result<()> {
-    // Over SSH the system clipboard is the remote machine's, if it has one: the terminal's is
-    // the one wanted.
-    if atuin_common::env::var_os("SSH_CONNECTION").is_some() {
-        return Ok(terminal::copy(s)?);
-    }
-    let system = || -> Result<()> {
-        let mut ctx = arboard::Clipboard::new()?;
-        ctx.set_text(s.to_owned())?;
-        // Read it back so the clipboard owner keeps it after we exit.
-        ctx.get_text()?;
-        Ok(())
-    };
-    system().or_else(|_| Ok(terminal::copy(s)?))
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn set_clipboard(s: &str) -> Result<()> {
-    Ok(terminal::copy(s)?)
 }
 
 #[cfg(test)]

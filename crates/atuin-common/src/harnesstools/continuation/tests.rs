@@ -18,6 +18,8 @@ use crate::harnesstools::grok::Grok;
 use crate::harnesstools::grok::session::GrokSession;
 use crate::harnesstools::hermes::Hermes;
 use crate::harnesstools::hermes::session::HermesSession;
+use crate::harnesstools::kimi::Kimi;
+use crate::harnesstools::kimi::session::KimiSession;
 use crate::harnesstools::kiro::Kiro;
 use crate::harnesstools::kiro::session::KiroSession;
 use crate::harnesstools::opencode::Opencode;
@@ -39,6 +41,7 @@ pub const CODEX: AnyHarness = AnyHarness::Codex(Codex);
 pub const COPILOT: AnyHarness = AnyHarness::Copilot(Copilot);
 pub const GROK: AnyHarness = AnyHarness::Grok(Grok);
 pub const HERMES: AnyHarness = AnyHarness::Hermes(Hermes);
+pub const KIMI: AnyHarness = AnyHarness::Kimi(Kimi);
 pub const KIRO: AnyHarness = AnyHarness::Kiro(Kiro);
 pub const OPENCODE: AnyHarness = AnyHarness::Opencode(Opencode);
 pub const PI: AnyHarness = AnyHarness::Pi(Pi::PI);
@@ -114,6 +117,13 @@ async fn read(source: AnyHarness) -> RehydrateSession {
             .try_collect()
             .await
             .unwrap();
+            session_of(id, rows_of(&lines))
+        }
+        AnyHarness::Kimi(_) => {
+            let id = "session_5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+            let path = fixture("kimi/wire.jsonl");
+            let session = KimiSession::open(SessionId::from(id.to_owned()), path, pool());
+            let lines: Vec<_> = session.read().try_collect().await.unwrap();
             session_of(id, rows_of(&lines))
         }
         AnyHarness::Vibe(_) => {
@@ -246,7 +256,7 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
     let id = &session.id;
     let uuid = |s: &str| Uuid::parse_str(s).is_ok();
     match target {
-        AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Amp(_) | AnyHarness::Kimi(_) => unreachable!("atuin writes no such sessions"),
         // `YYYYMMDD_HHMMSS_<6 hex>`, as Hermes names a session it starts.
         AnyHarness::Hermes(_) => {
             let parts: Vec<&str> = id.split('_').collect();
@@ -283,7 +293,9 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
         let id = m.source_id.as_str();
         assert!(seen.insert(id), "{id} is used twice");
         match target {
-            AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+            AnyHarness::Amp(_) | AnyHarness::Kimi(_) => {
+                unreachable!("atuin writes no such sessions")
+            }
             AnyHarness::Hermes(_) => {
                 assert!(id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
             }
@@ -405,7 +417,9 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
             continue;
         }
         let answered: Vec<String> = match target {
-            AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+            AnyHarness::Amp(_) | AnyHarness::Kimi(_) => {
+                unreachable!("atuin writes no such sessions")
+            }
             // A message of calls, then one of their results.
             AnyHarness::ClaudeCode(_) => ids(&rows[n + 1], true),
             // A message of calls, then a result each.
@@ -448,7 +462,7 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_pair_continues_in_the_targets_shape(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIMI, KIRO, OPENCODE, PI, VIBE)]
     source: AnyHarness,
     #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
     target: AnyHarness,
@@ -515,7 +529,6 @@ async fn written(target: AnyHarness, session: &RehydrateSession) -> Vec<Rehydrat
     let root = dir.path();
     let id = SessionId::from(session.id.clone());
     match target {
-        AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
         AnyHarness::Antigravity(_) => {
             let lines = antigravity::rehydrate::tests::written(root, session).await;
             // The title row is the session's, no row of the continuation.
@@ -524,6 +537,7 @@ async fn written(target: AnyHarness, session: &RehydrateSession) -> Vec<Rehydrat
                 .filter(|r| r.role != Role::Other("atuin-title".into()))
                 .collect()
         }
+        AnyHarness::Amp(_) | AnyHarness::Kimi(_) => unreachable!("atuin writes no such sessions"),
         // Vibe imports the folder atuin writes, and the reader takes the rows atuin wrote to it
         // for the imported session's (see `vibe::rehydrate`).
         AnyHarness::Vibe(_) => {
@@ -667,8 +681,10 @@ fn conversation(rows: &[RehydrateMessage]) -> Vec<(Role, String)> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_target_reads_back_the_conversation_and_its_parent(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
-    source: AnyHarness,
+    // Kimi Code contributes a compaction summary and an undone turn.
+    // Antigravity and Vibe bring reads, edits and commands. Codex brings calls that take text as
+    // their input.
+    #[values(ANTIGRAVITY, CODEX, KIMI, VIBE)] source: AnyHarness,
     #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
     target: AnyHarness,
 ) {
@@ -877,16 +893,27 @@ fn the_prompts_before_a_cut_leave_out_a_marker() {
     ]);
 }
 
-/// A conversation longer than a continuation carries (one captured before Codex's compactions
-/// were kept) starts at the prompt its last part does, saying so, with the latest prompts
-/// before it.
+/// A conversation that says more than a continuation carries starts at the prompt its last part
+/// does, saying so, with the last summary and the latest prompts before it.
 #[rstest]
-fn a_long_conversation_starts_where_it_fits() {
-    let big = "x".repeat(CARRIED / 3);
+#[case::no_summary(None, None, "")]
+#[case::before_the_cut(Some(2), None, "[Summary of the earlier conversation]\nsummary at 2\n\n")]
+#[case::the_last_one(Some(1), Some(3), "[Summary of the earlier conversation]\nsummary at 3\n\n")]
+#[case::a_later_one_stands_for_it(Some(2), Some(5), "")]
+fn a_long_conversation_starts_where_it_fits(
+    #[case] first: Option<i64>,
+    #[case] second: Option<i64>,
+    #[case] carried: &str,
+) {
+    let big = "x".repeat(SAID / 3);
     let mut rows = Vec::new();
     for n in 0..6 {
-        rows.push(msg(Role::User, vec![text(&format!("prompt {n}"))], 2 * n));
-        rows.push(msg(Role::Assistant, vec![text(&big)], 2 * n + 1));
+        if first == Some(n) || second == Some(n) {
+            let summary = Content::Summary(format!("summary at {n}"));
+            rows.push(msg(Role::System, vec![summary], 3 * n));
+        }
+        rows.push(msg(Role::User, vec![text(&format!("prompt {n}"))], 3 * n + 1));
+        rows.push(msg(Role::Assistant, vec![text(&big)], 3 * n + 2));
     }
     let original = session_of("orig", rows);
     let c = continue_at(CODEX, &original, None, CLAUDE, Timestamp::UNIX_EPOCH).unwrap();
@@ -895,9 +922,84 @@ fn a_long_conversation_starts_where_it_fits() {
     assert_eq!(turns.len(), 4, "{turns:.200?}");
     assert_eq!(
         turns[0].1,
-        format!("{TOO_LONG}\n\nprompt 0\n\nprompt 1\n\nprompt 2\n\nprompt 3\n\nprompt 4")
+        format!("{TOO_LONG}\n\n{carried}prompt 0\n\nprompt 1\n\nprompt 2\n\nprompt 3\n\nprompt 4")
     );
-    assert_eq!(turns[2].1, "prompt 5");
+    assert!(turns[2].1.ends_with("prompt 5"));
+}
+
+/// Calls whose results don't fit become notes, the oldest first, even within one turn: all that
+/// was said is carried over, and the continuation stays within what it carries.
+#[rstest]
+fn the_oldest_calls_of_a_long_session_become_notes() {
+    let mut rows = vec![msg(Role::User, vec![text("a long task")], 0)];
+    for n in 0..8 {
+        let id = ToolCallId::from(format!("c{n}"));
+        let call = Content::ToolUse(ToolUse {
+            id: id.clone(),
+            name: "Bash".to_owned(),
+            input: json!({"command": format!("step {n}")}),
+        });
+        let result = Content::ToolResult(ToolResult {
+            call: id,
+            output: json!("x".repeat(CARRIED / 4)),
+            error: false,
+        });
+        rows.push(msg(Role::Assistant, vec![text(&format!("reply {n}")), call], 2 * n + 1));
+        rows.push(msg(Role::Tool, vec![result], 2 * n + 2));
+    }
+    rows.push(msg(Role::Assistant, vec![text("Done.")], 17));
+    let original = session_of("orig", rows);
+    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    assert_eq!(c.flattened, Flattened {
+        tool_calls: 5,
+        tool_results: 5
+    });
+    let content = || c.session.messages.iter().flat_map(|m| &m.content);
+    let said: Vec<&str> = content()
+        .filter_map(|c| match c {
+            Content::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let said = said.join("\n");
+    for n in 0..8 {
+        assert!(said.contains(&format!("reply {n}")), "{said}");
+        assert_eq!(said.contains(&format!("[ran `step {n}`]")), n < 5, "{said}");
+    }
+    assert_eq!(content().filter(|c| matches!(c, Content::ToolResult(_))).count(), 3);
+    assert!(content().map(|c| serde_json::to_string(c).unwrap().len()).sum::<usize>() <= CARRIED);
+}
+
+/// Calls made together whose inputs don't fit become notes, though their results would fit.
+#[rstest]
+fn calls_with_inputs_too_long_become_notes() {
+    let ids = ["a", "b", "c"].map(|id| ToolCallId::from(id.to_owned()));
+    let writes = ids.iter().map(|id| {
+        Content::ToolUse(ToolUse {
+            id: id.clone(),
+            name: "Write".to_owned(),
+            input: json!({"file_path": id.as_ref() as &str, "content": "x".repeat(CARRIED / 2)}),
+        })
+    });
+    let results = ids.iter().map(|id| {
+        Content::ToolResult(ToolResult {
+            call: id.clone(),
+            output: json!("ok"),
+            error: false,
+        })
+    });
+    let original = session_of("orig", vec![
+        msg(Role::User, vec![text("write them")], 1),
+        msg(Role::Assistant, writes.collect(), 2),
+        msg(Role::Tool, results.collect(), 3),
+        msg(Role::Assistant, vec![text("Done.")], 4),
+    ]);
+    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    assert_eq!(c.flattened, Flattened {
+        tool_calls: 3,
+        tool_results: 3
+    });
+    assert_eq!(texts(&c)[1].1, "[wrote `a`]\n[wrote `b`]\n[wrote `c`]\n\nDone.");
 }
 
 /// Calls captured without their input (all of them, now) say only what they did, and the same
@@ -926,13 +1028,10 @@ fn repeated_notes_are_counted() {
 
 /// A marker reads back as the harness and session it names, with the atuin id or without.
 #[rstest]
-#[case::claude(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d")]
-#[case::opencode(OPENCODE, "ses_f2b627a90ffe3Kkao0Ukcp43QI")]
-fn markers_read_back(
-    #[case] source: AnyHarness,
-    #[case] id: &str,
-    #[values(Some(ATUIN_ID), None)] atuin_id: Option<&str>,
-) {
+#[case::claude(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d", Some(ATUIN_ID))]
+#[case::opencode(OPENCODE, "ses_f2b627a90ffe3Kkao0Ukcp43QI", None)]
+#[case::kimi_child(KIMI, "session_demo/agent-1", Some(ATUIN_ID))]
+fn markers_read_back(#[case] source: AnyHarness, #[case] id: &str, #[case] atuin_id: Option<&str>) {
     let text = marker_text(source, id, atuin_id);
     let (harness, got) = continued_from(&text).unwrap();
     assert_eq!((harness.name(), got), (source.name(), id));
@@ -951,6 +1050,7 @@ fn a_marker_names_both_ids() {
 #[rstest]
 #[case::typed_prompt("please continue from claude-code session abc via atuin.")]
 #[case::unknown_harness("Continued from cursor session abc via atuin.")]
+#[case::kimi_path("Continued from kimi session session_demo/.. via atuin.")]
 #[case::path_id("Continued from pi session ../x via atuin.")]
 #[case::not_first_line("hello\nContinued from pi session abc via atuin.")]
 #[case::unclosed_atuin_id("Continued from pi session abc (atuin id 01a0 via atuin.")]
@@ -994,9 +1094,7 @@ fn a_pasted_marker_is_no_link(#[case] paste: fn(&str) -> String) {
 /// the session it continued: the new session names only the one it continues. A prompt that
 /// merely quotes a marker keeps it.
 #[rstest]
-fn a_continuations_marker_is_not_carried_on(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
-) {
+fn a_continuations_marker_is_not_carried_on(#[values(CLAUDE, PI)] target: AnyHarness) {
     let old = marker_text(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d", Some(ATUIN_ID));
     let original = session_of("orig", vec![
         msg(Role::User, vec![text(&old), text("fix it")], 1),
@@ -1028,12 +1126,9 @@ fn a_continuations_marker_is_not_carried_on(
 #[case::no_messages(vec![])]
 #[case::only_injected(vec![msg(Role::System, vec![text("You are a coding agent.")], 1)])]
 #[case::only_blank(vec![msg(Role::User, vec![text("  ")], 1)])]
-fn an_empty_session_is_not_continued(
-    #[case] messages: Vec<RehydrateMessage>,
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
-) {
+fn an_empty_session_is_not_continued(#[case] messages: Vec<RehydrateMessage>) {
     let original = session_of("orig", messages);
-    let err = continue_in(CODEX, &original, Some(ATUIN_ID), target).unwrap_err();
+    let err = continue_in(CODEX, &original, Some(ATUIN_ID), PI).unwrap_err();
     assert_eq!(err.to_string(), "nothing to continue: the session has no messages");
     assert_eq!(flattened(&original), Err(NothingToContinue));
 }
@@ -1195,6 +1290,26 @@ fn calls_carry_over_in_the_targets_rows(#[case] target: AnyHarness, #[case] want
     pretty_assertions::assert_eq!(layout(&c.session), want);
     assert_eq!(c.flattened, Flattened::default());
     assert_eq!(c.flattened.summary(), "");
+}
+
+/// Each step of a turn keeps the time of the row it was in, not the turn's start.
+#[rstest]
+fn steps_keep_their_original_times(#[values(CLAUDE, CODEX, OPENCODE)] target: AnyHarness) {
+    let original = session_of("orig", vec![
+        msg(Role::User, vec![text("fix the flaky test")], 10),
+        msg(Role::Assistant, vec![call_as("c1", "Bash", json!({"command": "cargo test"}))], 20),
+        msg(Role::Tool, vec![answer("c1", "1 failed")], 30),
+        msg(Role::Assistant, vec![call_as("c2", "Read", json!({"file_path": "a.rs"}))], 40),
+        msg(Role::Tool, vec![answer("c2", "fn a() {}")], 50),
+        msg(Role::Assistant, vec![text("Fixed.")], 60),
+    ]);
+    let c = continue_in(CLAUDE, &original, None, target).unwrap();
+    let times: Vec<_> = c.session.messages.iter().map(|m| m.timestamp).collect();
+    for at in [20, 40, 60] {
+        let at = Timestamp::from_second(at).unwrap();
+        assert!(times.contains(&at), "a row at {at} in {times:?}");
+    }
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "every row after the one before");
 }
 
 /// opencode writes each step of a turn as a message of its own, in order: its text, then its

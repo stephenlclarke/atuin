@@ -7,13 +7,14 @@ extern crate tracing;
 pub mod api_client;
 #[cfg(feature = "sync")]
 pub mod auth;
+#[cfg(any(feature = "sync", feature = "hub"))]
+mod extra_headers;
 #[cfg(feature = "hub")]
 pub mod hub;
 
 #[cfg(feature = "ai")]
 pub mod ai_session;
 pub mod database;
-pub mod distro;
 pub mod history;
 mod i18n;
 pub mod import;
@@ -28,4 +29,5 @@ pub mod plugin;
 pub mod record;
 pub mod settings;
 pub mod theme;
+pub mod time_range;
 pub mod tui;

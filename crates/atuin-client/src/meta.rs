@@ -32,7 +32,7 @@ const KEY_WHATS_NEW_SEEN: &str = "whats_new_seen";
 /// Present when sync is [`SyncChoice::Disabled`], so a missing key means that sync is enabled.
 const KEY_SYNC_TURNED_OFF: &str = "sync_turned_off";
 
-const HUB_TOKEN_PREFIX: &str = "atapi_";
+pub(crate) const HUB_TOKEN_PREFIX: &str = "atapi_";
 
 /// The longest to wait for another process's commit to the store before failing.
 const LOCK_WAIT: Duration = Duration::from_mins(1);
@@ -323,10 +323,6 @@ impl MetaStore {
         Ok(())
     }
 
-    pub async fn hub_logged_in(&self) -> Result<bool> {
-        Ok(self.get(KEY_HUB_SESSION).await?.is_some())
-    }
-
     // File migration: on first open, migrate old plain-text files into the database.
     // Old files are left in place for safe downgrades.
 
@@ -522,15 +518,6 @@ mod tests {
 
         store.delete_session().await.unwrap();
         assert!(!store.logged_in().await.unwrap());
-    }
-
-    #[rstest]
-    #[case::sync(KEY_SESSION)]
-    #[case::hub(KEY_HUB_SESSION)]
-    #[tokio::test]
-    async fn logged_in_with_either_session(#[future(awt)] store: MetaStore, #[case] key: &str) {
-        store.set(key, "tok123").await.unwrap();
-        assert!(store.logged_in().await.unwrap());
     }
 
     #[rstest]

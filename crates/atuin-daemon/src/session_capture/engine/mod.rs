@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -14,6 +13,7 @@ use atuin_common::harnesstools::session::any::{
 use atuin_common::harnesstools::session::{
     AnyMessage, CaptureError, Checkpoint, RuntimeError, SessionEvent, SessionId, TitleChange,
 };
+use atuin_common::panic::PanicExt as _;
 use atuin_common::sync::BlockingPool;
 use futures::{FutureExt, Stream, StreamExt};
 use parking_lot::Mutex;
@@ -100,7 +100,7 @@ where
             }
             Err(panic) => {
                 tracing::error!(
-                    panic = panic_message(&*panic),
+                    panic = panic.message(),
                     ?kind,
                     ?delay,
                     "ai-session capture panicked; restarting it"
@@ -141,15 +141,6 @@ async fn listen(
     };
     capture(kind, &sink, listener.events(since, checkpoint), &opened, UNTIMED_GRACE).await;
     Ok(())
-}
-
-/// What a panic said, when it said it as text.
-fn panic_message(panic: &(dyn Any + Send)) -> &str {
-    panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("(not text)")
 }
 
 /// Capture every event of one harness's listener until it ends. Rows waiting for a timestamp
@@ -234,7 +225,7 @@ async fn capture(
                 };
                 if let Err(panic) = AssertUnwindSafe(line).catch_unwind().await {
                     tracing::error!(
-                        panic = panic_message(&*panic),
+                        panic = panic.message(),
                         ?kind,
                         %session,
                         "capturing an ai-session line panicked; passing over it"
@@ -936,7 +927,7 @@ mod tests {
             let fail = point == Point::CapturePushing
                 && self
                     .0
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok();
             Box::pin(async move {
                 if fail {

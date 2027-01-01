@@ -47,8 +47,9 @@ pub enum ThreadLookup {
 }
 
 impl HubLogin {
-    /// Find the user's thread matching `session` among the 5000 most recently active of its
-    /// harness.
+    /// Find the thread the user authored as `session`: one of their own, or one that an
+    /// organization they belong to owns. A hub that takes no `session` has only the user's own
+    /// threads searched, the 5000 most recently active of the harness.
     pub async fn find_thread(
         &self,
         session: &pb::HarnessSession,
@@ -66,7 +67,8 @@ impl HubLogin {
         Ok(ThreadLookup::NotFoundYet(page_token))
     }
 
-    /// Look for the user's thread matching `session` in one page of the threads of its harness,
+    /// Look for the thread the user authored as `session`, as [`Self::find_thread`] does. A hub
+    /// that takes no `session` has one page of the user's own threads of the harness searched,
     /// the most recently active first. An empty `page_token` reads the first page.
     pub async fn find_thread_in_page(
         &self,
@@ -84,6 +86,10 @@ impl HubLogin {
             page_size: PAGE_SIZE,
             page_token,
             share: None,
+            org_slug: None,
+            // The hub answers with this thread alone, and finds it when an organization owns it.
+            // A hub that takes no `session` answers with a page of the user's own threads.
+            session: Some(session.clone()),
         });
         let page = self
             .caller
@@ -107,7 +113,8 @@ impl HubLogin {
     /// Get a link that opens `thread` to anyone holding it, creating a link-only share if no
     /// share of it has one.
     pub async fn thread_link(&self, thread: &pb::UuidV7) -> Result<ShareLink, HubCallError> {
-        if let Some(link) = self.thread_shares(thread).await?.iter().find_map(ShareLink::of) {
+        let shares = self.thread_shares(thread, SharesOf::WholeThread).await?;
+        if let Some(link) = shares.iter().find_map(ShareLink::of) {
             return Ok(link);
         }
 
@@ -118,7 +125,7 @@ impl HubLogin {
             target: Some(pb::ShareTarget::of_thread(thread)),
             audience: Some(pb::ShareAudience {
                 link: true,
-                org_slugs: Vec::new(),
+                ..Default::default()
             }),
         });
         let created = self
@@ -132,10 +139,18 @@ impl HubLogin {
         created.share.as_ref().and_then(ShareLink::of).ok_or(HubCallError::Incomplete("share link"))
     }
 
-    /// Delete every share of `thread`, so that no link and no organization opens it.
+    /// Delete every share of `thread`, whole or an excerpt, so that no link and no organization
+    /// opens any of it.
     pub async fn delete_thread_shares(&self, thread: &pb::Thread) -> Result<(), HubCallError> {
         let id = thread.id.clone().ok_or(HubCallError::Incomplete("thread id"))?;
-        for share in self.thread_shares(&id).await? {
+        // A hub older than `thread_id` ignores it, and lists the caller's own shares rather than
+        // those of the thread's owner, which may be an organization; by target it lists the
+        // owner's whole-thread shares on every hub.
+        let whole = self.thread_shares(&id, SharesOf::WholeThread).await?;
+        let mut shares = self.thread_shares(&id, SharesOf::AnyPart).await?;
+        shares.retain(|share| !whole.iter().any(|other| other.id == share.id));
+        shares.extend(whole);
+        for share in shares {
             let id = share.id.ok_or(HubCallError::Incomplete("share id"))?;
             let request = self.caller.request(pb::DeleteShareRequest { id: Some(id) });
             match self.caller.service.clone().delete_share(request).await {
@@ -148,14 +163,22 @@ impl HubLogin {
         Ok(())
     }
 
-    /// List every share of `thread`, newest first.
-    async fn thread_shares(&self, thread: &pb::UuidV7) -> Result<Vec<pb::Share>, HubCallError> {
-        let target = pb::ShareTarget::of_thread(thread);
+    /// List the shares of `thread` that `of` names, newest first.
+    async fn thread_shares(
+        &self,
+        thread: &pb::UuidV7,
+        of: SharesOf,
+    ) -> Result<Vec<pb::Share>, HubCallError> {
+        let (target, thread_id) = match of {
+            SharesOf::WholeThread => (Some(pb::ShareTarget::of_thread(thread)), None),
+            SharesOf::AnyPart => (None, Some(thread.clone())),
+        };
         let mut shares = Vec::new();
         let mut page_token = String::new();
         loop {
             let request = self.caller.request(pb::ListSharesRequest {
-                target: Some(target.clone()),
+                target: target.clone(),
+                thread_id: thread_id.clone(),
                 page_size: 0,
                 page_token,
             });
@@ -167,7 +190,8 @@ impl HubLogin {
                 .await
                 .map_err(HubCallError::from)?
                 .into_inner();
-            shares.extend(page.shares);
+            // A hub older than `thread_id` ignores it and lists every share of the owner's.
+            shares.extend(page.shares.into_iter().filter(|share| share.is_of(thread)));
             if page.next_page_token.is_empty() {
                 return Ok(shares);
             }
@@ -259,6 +283,136 @@ impl HubLogin {
             Err(status) => Err(status.into()),
         }
     }
+
+    /// Search the calling user's personal threads on Atuin Hub by relevance.
+    pub async fn search_threads(
+        &self,
+        terms: Vec<String>,
+        page_size: u32,
+    ) -> Result<Vec<pb::ThreadHit>, HubCallError> {
+        let request = self.caller.request(pb::SearchThreadsRequest {
+            query: Some(pb::ThreadQuery {
+                filter: Some(pb::ThreadFilter {
+                    include_subagents: false,
+                    ..pb::ThreadFilter::default()
+                }),
+                terms,
+                prefix_last_term: false,
+                roles: Vec::new(),
+                active_after: None,
+                active_before: None,
+            }),
+            order: pb::ThreadOrder::Relevance as i32,
+            page_size: page_size.min(50),
+            page_token: String::new(),
+        });
+        let resp = self
+            .caller
+            .service
+            .clone()
+            .search_threads(request)
+            .await
+            .map_err(HubCallError::from)?
+            .into_inner();
+        Ok(resp.hits)
+    }
+
+    /// Search threads owned by `org_slug` on Atuin Hub by relevance.
+    pub async fn search_org_threads(
+        &self,
+        org_slug: &str,
+        terms: Vec<String>,
+        page_size: u32,
+    ) -> Result<Vec<pb::ThreadHit>, HubCallError> {
+        let request = self.caller.request(pb::SearchOrgThreadsRequest {
+            org_slug: org_slug.to_owned(),
+            query: Some(pb::ThreadQuery {
+                filter: Some(pb::ThreadFilter {
+                    include_subagents: false,
+                    ..pb::ThreadFilter::default()
+                }),
+                terms,
+                prefix_last_term: false,
+                roles: Vec::new(),
+                active_after: None,
+                active_before: None,
+            }),
+            order: pb::ThreadOrder::Relevance as i32,
+            page_size: page_size.min(50),
+            page_token: String::new(),
+        });
+        let resp = self
+            .caller
+            .service
+            .clone()
+            .search_org_threads(request)
+            .await
+            .map_err(HubCallError::from)?
+            .into_inner();
+        Ok(resp.hits)
+    }
+
+    /// Page through `thread_id` (optionally scoped to `org_slug`) up to `max_pages`, retaining
+    /// only the last `keep_tail` messages in memory.
+    ///
+    /// Returns `(tail_messages, reached_end)` where `reached_end` is `true` iff pagination reached
+    /// the actual end of the thread (no remaining `next_page_token`). Callers should preserve the
+    /// thread's `last_reply` when `reached_end` is `false` instead of replacing it with mid-thread
+    /// messages.
+    pub async fn list_thread_messages(
+        &self,
+        thread_id: pb::UuidV7,
+        org_slug: Option<String>,
+        page_size: u32,
+        max_pages: usize,
+        keep_tail: usize,
+    ) -> Result<(Vec<pb::ThreadMessage>, bool), HubCallError> {
+        use std::collections::VecDeque;
+
+        let tail_cap = keep_tail.max(1);
+        let mut tail: VecDeque<pb::ThreadMessage> = VecDeque::with_capacity(tail_cap);
+        let mut page_token = String::new();
+        let mut reached_end = false;
+
+        for _ in 0..max_pages.max(1) {
+            let request = self.caller.request(pb::ListThreadMessagesRequest {
+                thread_id: Some(thread_id.clone()),
+                page_size: page_size.min(200),
+                page_token,
+                share: None,
+                org_slug: org_slug.clone(),
+            });
+            let resp = self
+                .caller
+                .service
+                .clone()
+                .list_thread_messages(request)
+                .await
+                .map_err(HubCallError::from)?
+                .into_inner();
+            for msg in resp.messages {
+                if tail.len() >= tail_cap {
+                    tail.pop_front();
+                }
+                tail.push_back(msg);
+            }
+            if resp.next_page_token.is_empty() {
+                reached_end = true;
+                break;
+            }
+            page_token = resp.next_page_token;
+        }
+        Ok((tail.into_iter().collect(), reached_end))
+    }
+}
+
+/// Which of a thread's shares [`HubLogin::thread_shares`] lists.
+#[derive(Clone, Copy)]
+enum SharesOf {
+    /// Those of the whole thread.
+    WholeThread,
+    /// Those of the whole thread and of excerpts of it.
+    AnyPart,
 }
 
 impl pb::ShareTarget {
@@ -268,6 +422,18 @@ impl pb::ShareTarget {
                 id: Some(thread.clone()),
             })),
         }
+    }
+}
+
+impl pb::Share {
+    /// Whether this share is of `thread`, whole or in part.
+    fn is_of(&self, thread: &pb::UuidV7) -> bool {
+        let shared = match self.target.as_ref().and_then(|target| target.target.as_ref()) {
+            Some(pb::share_target::Target::Thread(shared)) => shared.id.as_ref(),
+            Some(pb::share_target::Target::Excerpt(excerpt)) => excerpt.thread_id.as_ref(),
+            None => None,
+        };
+        shared == Some(thread)
     }
 }
 

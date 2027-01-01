@@ -4,7 +4,7 @@ use std::fs::Permissions;
 use std::io;
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -152,10 +152,8 @@ impl Launchd {
     /// Nobody else has a `gui/<uid>` domain, and launchd starts the agent with `HOME` set to the
     /// user's home, whatever this client's is.
     fn is_available() -> bool {
-        let console = std::fs::metadata("/dev/console")
-            .is_ok_and(|console| console.uid() == atuin_common::os::unix::uid());
         // The user's agents live in `~/Library/LaunchAgents`, `~` being the home launchd uses.
-        console
+        atuin_common::os::macos::console::is_at_screen()
             && LaunchdServiceManager::user().domain.plist_dir().is_ok_and(|agents| {
                 agents.parent().and_then(Path::parent)
                     == atuin_common::dirs::try_home_dir().ok().as_deref()
@@ -577,7 +575,7 @@ impl AgentPlist {
 
     /// The `ATUIN_` variables that aren't settings: those a shell sets to describe itself and the
     /// command it runs, and secrets, which would be written to the plist.
-    const NOT_INHERITED: [&str; 23] = [
+    const NOT_INHERITED: [&str; 24] = [
         "ATUIN_SESSION",
         "ATUIN_HISTORY_ID",
         "ATUIN_SHLVL",
@@ -599,6 +597,7 @@ impl AgentPlist {
         "ATUIN_HISTORY_INTENT",
         "ATUIN_PASSWORD",
         "ATUIN_ENCRYPTION_KEY",
+        "ATUIN_API_TOKEN",
         "ATUIN_GITHUB_TOKEN",
         "ATUIN_DB_URI",
     ];
@@ -812,6 +811,7 @@ mod tests {
     #[case::shell_session("ATUIN_SESSION", false)]
     #[case::shell_command("ATUIN_HISTORY_ID", false)]
     #[case::secret("ATUIN_PASSWORD", false)]
+    #[case::api_token("ATUIN_API_TOKEN", false)]
     #[case::xdg("XDG_DATA_HOME", true)]
     #[case::tmpdir_set_separately("TMPDIR", false)]
     #[case::path("PATH", true)]

@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 
+#[cfg(panic = "abort")]
+compile_error!(
+    "atuin-server must unwind, or a panic in one request ends the server for everyone. Set \
+     `CARGO_PROFILE_<PROFILE>_PANIC=unwind`, for example `CARGO_PROFILE_DIST_PANIC=unwind`."
+);
+
 use std::net::SocketAddr;
 
 use atuin_common::cli_reference::CommandReference;
@@ -11,6 +17,11 @@ use eyre::{Context, Result};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
+
+/// musl's own `malloc` is slow, mostly when several threads allocate.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser, Debug)]
 #[clap(name = "atuin-server", about = "Atuin sync server", version, infer_subcommands = true)]

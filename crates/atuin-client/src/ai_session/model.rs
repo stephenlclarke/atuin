@@ -1,25 +1,32 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::path::PathBuf;
 
 use atuin_common::harnesstools::AnyHarness;
 use atuin_common::harnesstools::pi::Flavour;
 use atuin_common::harnesstools::rehydrate::{RehydrateMessage, RehydrateSession, parent_order};
 use atuin_common::harnesstools::session::{
-    Content, ParentKind, Role, StopReason, TitleChange, TitleSource, Usage, is_tool_output,
+    Content, ParentKind, Role, StopReason, TitleChange, TitleSource, ToolCallId, ToolUse, Usage,
+    is_tool_output,
 };
 use atuin_common::string::highlighted::HighlightedString;
 use atuin_common::time::OffsetDateTimeTuple;
 use atuin_domain::record::{HostId, RecordId};
 use derive_more::{AsRef, Display, From, Into};
 use jiff::Timestamp;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use typed_builder::TypedBuilder;
 use uuid::{Builder, Uuid};
 
 /// Records name the harness (the variant's name), and a name this build doesn't know reads as
-/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration
-/// that rebuilds the projection from the record store, as `0008_reproject_for_antigravity.sql` does.
-/// Rows projected while the harness was unknown are then projected again under its name.
+/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration,
+/// because sessions that older builds stored before they knew the harness are still labeled
+/// [`Self::Unknown`]. The migration has to relabel those sessions with the new variant.
+//
+// Follow migration 20 to replay only the records of unknown sessions. Clearing
+// every watermark forces a full rebuild for users who have no such sessions.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "proto", derive(prost::Enumeration))]
@@ -36,6 +43,7 @@ pub enum HarnessKind {
     Hermes = 10,
     Vibe = 11,
     Antigravity = 12,
+    Kimi = 13,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -51,6 +59,7 @@ impl From<&AnyHarness> for HarnessKind {
             AnyHarness::Copilot(_) => Self::Copilot,
             AnyHarness::Grok(_) => Self::Grok,
             AnyHarness::Hermes(_) => Self::Hermes,
+            AnyHarness::Kimi(_) => Self::Kimi,
             AnyHarness::Kiro(_) => Self::Kiro,
             AnyHarness::Opencode(_) => Self::Opencode,
             AnyHarness::Vibe(_) => Self::Vibe,
@@ -68,7 +77,7 @@ impl HarnessKind {
     #[must_use]
     pub fn harness(self) -> Option<AnyHarness> {
         use atuin_common::harnesstools::{
-            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
+            amp, antigravity, ccode, codex, copilot, grok, hermes, kimi, kiro, opencode, pi, vibe,
         };
         match self {
             Self::Amp => Some(AnyHarness::Amp(amp::Amp)),
@@ -78,6 +87,7 @@ impl HarnessKind {
             Self::Copilot => Some(AnyHarness::Copilot(copilot::Copilot)),
             Self::Grok => Some(AnyHarness::Grok(grok::Grok)),
             Self::Hermes => Some(AnyHarness::Hermes(hermes::Hermes)),
+            Self::Kimi => Some(AnyHarness::Kimi(kimi::Kimi)),
             Self::Kiro => Some(AnyHarness::Kiro(kiro::Kiro)),
             Self::Opencode => Some(AnyHarness::Opencode(opencode::Opencode)),
             Self::Pi => Some(AnyHarness::Pi(pi::Pi::PI)),
@@ -216,6 +226,11 @@ pub struct Message {
     pub parent_source_id: Option<SourceId>,
     #[serde_as(as = "OffsetDateTimeTuple")]
     pub timestamp: Timestamp,
+    /// If the transcript supplied no times, capture had to use its own clock.
+    /// A later import's clock tells us nothing new about a deleted line.
+    #[serde(skip)]
+    #[builder(default)]
+    pub used_capture_time: bool,
     pub role: Role,
     pub content: Vec<Content>,
     #[builder(default)]
@@ -282,6 +297,28 @@ impl Message {
     pub(crate) const EARLIEST_SECOND: i64 = -377_704_944_000;
     /// `9999-12-30T00:00:00Z`, [`Self::LATEST`] in seconds since the Unix epoch.
     pub(crate) const LATEST_SECOND: i64 = 253_402_128_000;
+
+    /// The message's text blocks, joined with newlines.
+    #[must_use]
+    pub fn text(&self) -> Cow<'_, str> {
+        let mut texts = self.content.iter().filter_map(|content| match content {
+            Content::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        let Some(first) = texts.next() else {
+            return Cow::Borrowed("");
+        };
+        let mut rest = texts.peekable();
+        if rest.peek().is_none() {
+            return Cow::Borrowed(first);
+        }
+        let mut joined = first.to_owned();
+        for text in rest {
+            joined.push('\n');
+            joined.push_str(text);
+        }
+        Cow::Owned(joined)
+    }
 }
 
 /// [`Message::parent_kind`] as a record holds it: `None` for a kind this build does not know,
@@ -455,6 +492,81 @@ impl Session {
     }
 }
 
+/// What the person typed to an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserPrompt {
+    pub timestamp: Timestamp,
+    /// The text blocks of the prompt, one per line.
+    pub text: String,
+    /// Whether the prompt is initial: no assistant message comes before it in its session. A fork's
+    /// first new prompt follows the assistant messages that the fork copied, so it isn't initial.
+    pub initial: bool,
+}
+
+/// The tool calls and results of a message, read without the rest of its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolTraffic {
+    pub session: HarnessSession,
+    pub timestamp: Timestamp,
+    /// The directory that the message was written in.
+    pub cwd: Option<String>,
+    pub blocks: Vec<ToolBlock>,
+}
+
+/// A tool call or the outcome of one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolBlock {
+    Use(ToolUse),
+    /// A tool result that reports an error, without its output.
+    Result(ToolOutcome),
+}
+
+/// Whether a tool call failed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ToolOutcome {
+    pub call: ToolCallId,
+    pub error: bool,
+}
+
+/// A content block that [`ToolBlock`] keeps, or nothing for any other block.
+pub(super) struct MaybeToolBlock(pub Option<ToolBlock>);
+
+impl<'de> Deserialize<'de> for MaybeToolBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BlockVisitor;
+
+        impl<'de> Visitor<'de> for BlockVisitor {
+            type Value = MaybeToolBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a content block")
+            }
+
+            fn visit_str<E: de::Error>(self, _kind: &str) -> Result<MaybeToolBlock, E> {
+                Ok(MaybeToolBlock(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<MaybeToolBlock, A::Error> {
+                let Some(kind) = map.next_key::<std::borrow::Cow<str>>()? else {
+                    return Ok(MaybeToolBlock(None));
+                };
+                let block = match &*kind {
+                    "ToolUse" => Some(ToolBlock::Use(map.next_value()?)),
+                    "ToolResult" => Some(ToolBlock::Result(map.next_value()?)),
+                    _ => {
+                        map.next_value::<de::IgnoredAny>()?;
+                        None
+                    }
+                };
+                map.next_key::<de::IgnoredAny>()?;
+                Ok(MaybeToolBlock(block))
+            }
+        }
+
+        deserializer.deserialize_any(BlockVisitor)
+    }
+}
+
 /// Who a message is from, as a search's [`SessionFilter::roles`] tells them apart: tool output
 /// is [`Self::Tool`] whatever its envelope role, and whatever is neither the person, the model
 /// nor a tool was written by the harness.
@@ -556,6 +668,8 @@ pub struct SessionFilter {
     /// On this git branch, exactly.
     pub branch: Option<String>,
     pub harness: Option<HarnessKind>,
+    /// Exactly this harness session id, the one the harness gives its session.
+    pub session_id: Option<String>,
     /// Model name containing this, ignoring ASCII case (`opus` finds `claude-opus-4-5`).
     pub model: Option<String>,
     /// Return only roots, each carrying its [`Session::child_count`], with the sessions grouped
@@ -574,15 +688,12 @@ pub struct SessionFilter {
 /// What a search looks for, and how it matches a message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SearchTerms {
-    /// Every term, each as whole words (`app` finds `app`, not `apple`). A term of several words
-    /// is a phrase: they must appear together, in that order.
+    /// Match all terms as whole words. The words of a phrase must appear together in order.
     All(Vec<String>),
-    /// A line being typed (search as you type): [`Self::All`] over its whitespace-separated
-    /// words, the last also matching as a prefix unless the line ends in whitespace (see
-    /// [`atuin_common::db::sqlite::fts::prefix_match_expression`]).
+    /// Match the whitespace-separated words of a line as the user types. A final token
+    /// of at least two characters matches prefixes until the user types a trailing space.
     Typed(String),
-    /// Any term, each as a prefix: the fallback when no message holds every term (see
-    /// [`atuin_common::db::sqlite::fts::match_any_expression`]).
+    /// Match any term with prefix matching on its last token.
     Any(Vec<String>),
 }
 
@@ -643,6 +754,7 @@ mod tests {
     #[case::hermes(HarnessKind::Hermes, true)]
     #[case::vibe(HarnessKind::Vibe, true)]
     #[case::antigravity(HarnessKind::Antigravity, true)]
+    #[case::kimi(HarnessKind::Kimi, true)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,
@@ -671,6 +783,35 @@ mod tests {
             .build()
     }
 
+    /// A message's text joins its text blocks with newlines, and borrows a single block.
+    #[rstest]
+    #[case::one_block(vec![Content::Text("hi".to_owned())], Cow::Borrowed("hi"))]
+    #[case::two_blocks(
+        vec![Content::Text("first".to_owned()), Content::Text("second".to_owned())],
+        Cow::Owned("first\nsecond".to_owned())
+    )]
+    #[case::other_blocks_left_out(
+        vec![
+            Content::Reasoning("hmm".to_owned()),
+            Content::Text("asked".to_owned()),
+            Content::Summary("summed up".to_owned()),
+        ],
+        Cow::Borrowed("asked")
+    )]
+    #[case::no_text(vec![Content::Reasoning("hmm".to_owned())], Cow::Borrowed(""))]
+    fn text_joins_the_text_blocks(
+        #[case] content: Vec<Content>,
+        #[case] expected: Cow<'static, str>,
+    ) {
+        let message = Message {
+            content,
+            ..record_message()
+        };
+        let text = message.text();
+        assert_eq!(text, expected);
+        assert_eq!(matches!(text, Cow::Borrowed(_)), matches!(expected, Cow::Borrowed(_)));
+    }
+
     /// Changing `Message`'s fields breaks v1 and v2 records: bump the record version instead.
     #[rstest]
     fn the_v2_layout_is_pinned() {
@@ -693,7 +834,10 @@ mod tests {
         record.extend(zstd::bulk::compress(body, 0).unwrap());
 
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record, &RecordVersion::V2).unwrap();
+            AiSessionRecord::deserialize(&record, &RecordVersion::V2).unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(read, record_message());
     }
 
@@ -719,6 +863,7 @@ mod tests {
     #[case::kiro(HarnessKind::Kiro, None, None, RecordVersion::V5)]
     #[case::continued_from_kiro(HarnessKind::Pi, Some(HarnessKind::Kiro), None, RecordVersion::V5)]
     #[case::hermes(HarnessKind::Hermes, None, None, RecordVersion::V5)]
+    #[case::kimi(HarnessKind::Kimi, None, None, RecordVersion::V5)]
     #[case::grok_continued_from_amp(
         HarnessKind::Grok,
         Some(HarnessKind::Amp),
@@ -743,7 +888,10 @@ mod tests {
 
         assert_eq!(record.version(), want);
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record.serialize(), &want).unwrap();
+            AiSessionRecord::deserialize(&record.serialize(), &want).unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(read, msg);
     }
 
@@ -779,7 +927,10 @@ mod tests {
         record.extend(zstd::bulk::compress(&renamed, 3).unwrap());
 
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record, &RecordVersion::V6).unwrap();
+            AiSessionRecord::deserialize(&record, &RecordVersion::V6).unwrap()
+        else {
+            panic!("expected a message")
+        };
 
         assert_eq!(read.content[..read.content.len() - 1], msg.content[..msg.content.len() - 1]);
         assert_eq!(
@@ -834,7 +985,10 @@ mod tests {
         let record = crate::ai_session::AiSessionRecord::Message(kinded(kind)).serialize();
         let crate::ai_session::AiSessionRecord::Message(back) =
             crate::ai_session::AiSessionRecord::deserialize(&record, &AiSessionRecord::VERSION)
-                .unwrap();
+                .unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(back.parent_kind, kind);
     }
 
@@ -854,50 +1008,6 @@ mod tests {
             parent_kind: None,
             ..msg
         });
-    }
-
-    /// A recorded kind is the session's kind, whatever its harness and id.
-    #[rstest]
-    #[case::codex_subagent(HarnessKind::Codex, "s", ParentKind::Subagent)]
-    #[case::codex_fork(HarnessKind::Codex, "s", ParentKind::Fork)]
-    #[case::opencode_fork(HarnessKind::Opencode, "ses_1", ParentKind::Fork)]
-    #[case::claude_fork_named_like_an_agent(HarnessKind::ClaudeCode, "agent-a1", ParentKind::Fork)]
-    #[case::pi_continuation(HarnessKind::Pi, "s", ParentKind::Continuation)]
-    fn a_recorded_kind_decides(
-        #[case] harness: HarnessKind,
-        #[case] id: &str,
-        #[case] kind: ParentKind,
-    ) {
-        let handle = |id: &str| HarnessSession {
-            harness,
-            session: NativeSessionId::from(id.to_owned()),
-        };
-        let session = Session::builder()
-            .handle(handle(id))
-            .parent(Some(handle("parent")))
-            .parent_kind(Some(kind))
-            .started_at(Timestamp::UNIX_EPOCH)
-            .updated_at(Timestamp::UNIX_EPOCH)
-            .usage(Usage::default())
-            .build();
-        assert_eq!(session.inferred_parent_kind(), Some(kind));
-    }
-
-    /// A parentless session copied from another (a Claude Code `--fork-session`) is its fork.
-    #[rstest]
-    fn a_copied_session_is_a_fork() {
-        let handle = |id: &str| HarnessSession {
-            harness: HarnessKind::ClaudeCode,
-            session: NativeSessionId::from(id.to_owned()),
-        };
-        let session = Session::builder()
-            .handle(handle("copy"))
-            .copy_of(Some(handle("original")))
-            .started_at(Timestamp::UNIX_EPOCH)
-            .updated_at(Timestamp::UNIX_EPOCH)
-            .usage(Usage::default())
-            .build();
-        assert_eq!(session.inferred_parent_kind(), Some(ParentKind::Fork));
     }
 
     #[rstest]

@@ -11,15 +11,18 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+# Adds the MCP tools that read what the daemon's desktop capture stored.
+desktop-capture = ["atuin-daemon/desktop-capture", "dep:imara-diff"]
+
 [dependencies]
 atuin-client = { workspace = true, features = ["ai"] }
-atuin-common = { workspace = true, features = ["ai", "sqlite", "unicode"] }
+atuin-common = { workspace = true, features = ["ai", "os", "sqlite", "terminal", "unicode"] }
 atuin-daemon = { workspace = true, features = ["ai"] }
 atuin-domain = { workspace = true }
 
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-base64 = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 crossterm = { workspace = true, features = ["use-dev-tty", "event-stream"] }
 derive_more = { workspace = true }
@@ -27,6 +30,7 @@ eyre = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+imara-diff = { workspace = true, optional = true }
 i18n-embed = { workspace = true }
 jiff = { workspace = true }
 parking_lot = { workspace = true }
@@ -53,16 +57,11 @@ xxhash-rust = { workspace = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-arboard = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-arboard = { workspace = true, features = ["wayland-data-control"] }
-
 [dev-dependencies]
 atuin-common = { workspace = true, features = ["test-utils"] }
 proptest = { workspace = true }
 rstest = { workspace = true }
+tonic = { workspace = true }
 
 [lints]
 workspace = true

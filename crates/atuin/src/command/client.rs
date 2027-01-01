@@ -26,6 +26,9 @@ mod account;
 #[cfg(feature = "daemon")]
 mod daemon;
 
+#[cfg_attr(not(feature = "desktop-capture"), path = "client/desktop_capture/unavailable.rs")]
+mod desktop_capture;
+
 #[cfg(all(feature = "ai", feature = "daemon"))]
 mod ai_sessions;
 
@@ -41,6 +44,8 @@ mod import;
 mod info;
 mod init;
 mod internal;
+#[cfg(all(feature = "ai", feature = "daemon"))]
+mod interrupt;
 mod kv;
 #[cfg(feature = "ai")]
 mod mcp;
@@ -58,6 +63,31 @@ mod update;
 mod workspace;
 mod wrapped;
 
+#[cfg(feature = "ai")]
+#[derive(Subcommand, Debug)]
+pub enum Threads {
+    /// Enable capture for all supported agents, connect local MCP and offer to import conversations
+    ///
+    #[cfg_attr(feature = "ai-harness", doc = "Setup also installs the Atuin mod where supported.")]
+    /// Setup skips import when input or output is redirected unless you pass --yes.
+    /// MCP can read threads across agents, shell history and saved output.
+    /// Existing sync and Hub rules can automatically upload imported and new threads.
+    ///
+    /// For example, run `atuin threads setup claude-code` to connect and import Claude Code.
+    #[cfg(feature = "daemon")]
+    Setup {
+        /// Limit agent integrations and historical import to this agent
+        #[arg(value_parser = atuin_common::harnesstools::AnyHarness::from_name)]
+        agent: Option<atuin_common::harnesstools::AnyHarness>,
+
+        /// Import local conversations without prompting. Leave sync and Hub settings alone.
+        #[arg(long)]
+        yes: bool,
+    },
+    #[command(flatten)]
+    Session(atuin_ai::commands::ThreadsCmd),
+}
+
 #[derive(Subcommand, Debug, Couture)]
 #[command(infer_subcommands = true)]
 #[couture(inherit = ["ai", "sync", "data", "setup", "advanced"])]
@@ -65,12 +95,16 @@ pub enum Cmd {
     // Variant order sets the `--help` command list order, so keep the commands users reach for
     // most (search, sync, stats) at the top and the plumbing/config commands lower down.
     #[command(about = fl!("cmd-search"))]
-    Search(search::Cmd),
+    Search(Box<search::Cmd>),
 
     /// Work with captured command output
     #[cfg(feature = "daemon")]
     #[command(subcommand)]
     Output(output::Cmd),
+
+    #[cfg(feature = "desktop-capture")]
+    #[command(subcommand, about = fl!("cmd-desktop-capture"))]
+    DesktopCapture(desktop_capture::Cmd),
 
     #[command(about = fl!("cmd-stats"))]
     Stats(stats::Cmd),
@@ -145,7 +179,7 @@ pub enum Cmd {
     #[cfg(feature = "ai")]
     #[command(subcommand)]
     #[couture(category = "ai")]
-    Threads(atuin_ai::commands::ThreadsCmd),
+    Threads(Threads),
 
     /// Manage who can open your threads on Atuin Hub
     #[cfg(feature = "ai")]
@@ -163,10 +197,32 @@ pub enum Cmd {
     #[couture(category = "ai")]
     Mcp(mcp::Cmd),
 
+    /// Control daemon-native background interrupts across AI coding agents
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[command(subcommand)]
+    #[couture(category = "ai")]
+    Interrupt(interrupt::Cmd),
+
     #[command(about = fl!("cmd-wrapped"))]
     Wrapped {
         #[arg(help = fl!("arg-wrapped-year"))]
         year: Option<i32>,
+
+        #[arg(long, value_enum, default_value_t, help = fl!("arg-wrapped-mode"))]
+        mode: wrapped::Mode,
+
+        /// Play the film on a synthetic user's facts (debug builds only)
+        #[arg(long, hide = true)]
+        demo: Option<wrapped::DemoProfile>,
+
+        /// Print how the terminal age came about instead of playing the film (debug builds only)
+        #[arg(long, hide = true, conflicts_with = "explain_quotes")]
+        explain_age: bool,
+
+        /// Print the candidates for the manners quotes instead of playing the film (debug builds
+        /// only)
+        #[arg(long, hide = true, conflicts_with_all = ["demo", "explain_age"])]
+        explain_quotes: bool,
     },
 
     #[command(about = fl!("cmd-trick-or-treat"), hide = true)]
@@ -237,7 +293,15 @@ impl Cmd {
                 atuin_ai::commands::inline(&args);
                 return Ok(());
             }
-            Self::Threads(cmd) => return Self::Ai(cmd.into()).run(),
+            Self::Threads(Threads::Session(cmd)) => return Self::Ai(cmd.into()).run(),
+            #[cfg(feature = "daemon")]
+            Self::Threads(Threads::Setup { agent, yes }) => {
+                // Loading settings creates a config file. Validate the agents first.
+                return tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(setup::threads::run(agent, yes));
+            }
             Self::Resume(cmd) => return Self::Ai(atuin_ai::commands::Command::Resume(cmd)).run(),
             _ => {}
         }
@@ -257,9 +321,16 @@ impl Cmd {
         #[cfg(not(feature = "ai"))]
         let use_multi_thread_runtime = false;
 
-        let Some(future) = self.run_inner()? else {
-            // The command was handled synchronously; return.
-            return Ok(());
+        // A session's login runs `desktop-capture login`, which must never fail the login, even
+        // when the settings do not load.
+        let at_login = self.is_desktop_capture_login();
+
+        let future = match self.run_inner() {
+            Ok(Some(future)) => future,
+            // The command was handled synchronously.
+            Ok(None) => return Ok(()),
+            Err(_) if at_login => return Ok(()),
+            Err(err) => return Err(err),
         };
 
         let runtime = if use_multi_thread_runtime {
@@ -300,6 +371,13 @@ impl Cmd {
         // Logging is set up from the settings, so what loading them logs waits for it.
         let (settings, held) = HeldEvents::hold(Settings::new);
         let settings = settings.wrap_err("could not load client settings")?;
+        #[cfg(feature = "desktop-capture")]
+        if self.is_desktop_capture_login()
+            && (!settings.desktop_capture.enabled || !settings.daemon.enabled)
+        {
+            drop(sink);
+            return Ok(None);
+        }
         let logging = self
             .log_config(&settings)
             .map_or_else(LogCtx::without_logs, |config| LogCtx::try_enable("atuin", &config))
@@ -336,6 +414,8 @@ impl Cmd {
             Self::History(history) => return history.run(&Arc::new(settings)).await,
             #[cfg(feature = "ai")]
             Self::Hook(hook) => return hook.run(&Arc::new(settings)).await,
+            #[cfg(all(feature = "ai", feature = "daemon"))]
+            Self::Interrupt(cmd) => return cmd.run(&Arc::new(settings)).await,
             Self::Init(init) => return init.run(&settings).await,
             Self::Doctor => return doctor::run(&settings).await,
             #[cfg(feature = "self-update")]
@@ -346,6 +426,8 @@ impl Cmd {
             // Opens the databases itself, once no other daemon can be using them.
             #[cfg(feature = "daemon")]
             Self::Daemon(cmd) => return cmd.run(Arc::new(settings)).await,
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(cmd) => return cmd.run(&settings).await,
             Self::InternalDecoy => {
                 userio::log::error!("client-internal-decoy");
                 std::process::exit(1);
@@ -363,7 +445,7 @@ impl Cmd {
         let theme = theme_manager.load_theme(theme_name.as_str());
 
         match self {
-            Self::Setup(setup) => setup.run(&settings, &db, &sqlite_store).await,
+            Self::Setup(setup) => setup.run(&Arc::new(settings), &db, &sqlite_store).await,
             Self::Import(import) => {
                 import.run(&db).await?;
                 // Sync sends the record store, and the importers only write the history database.
@@ -403,7 +485,21 @@ impl Cmd {
                 Ok(())
             }
 
-            Self::Wrapped { year } => wrapped::run(year, &db, &settings, sqlite_store, theme).await,
+            Self::Wrapped {
+                year,
+                mode,
+                demo,
+                explain_age,
+                explain_quotes,
+            } => {
+                if explain_quotes {
+                    wrapped::explain_quotes(year, &settings).await
+                } else if explain_age {
+                    wrapped::explain_age(year, demo, &db, Arc::new(settings)).await
+                } else {
+                    wrapped::run(year, mode, demo, &db, Arc::new(settings)).await
+                }
+            }
 
             Self::TrickOrTreat(cmd) => cmd.run(&db, &settings).await,
 
@@ -422,11 +518,17 @@ impl Cmd {
             #[cfg(feature = "daemon")]
             Self::Daemon(_) => unreachable!(),
 
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(_) => unreachable!(),
+
             #[cfg(feature = "octavo")]
             Self::Workspace(_) => unreachable!(),
 
             #[cfg(feature = "ai")]
             Self::Hook(_) | Self::Threads(_) | Self::Resume(_) => unreachable!(),
+
+            #[cfg(all(feature = "ai", feature = "daemon"))]
+            Self::Interrupt(_) => unreachable!(),
 
             #[cfg(feature = "ai")]
             Self::Ai(cli) => {
@@ -495,6 +597,7 @@ impl Cmd {
             #[cfg(feature = "ai")]
             Self::Ai(cmd) if cmd.is_widget() => Some(Quiet::Drop),
             Self::Internal(_) => Some(Quiet::Drop),
+            _ if self.is_desktop_capture_login() => Some(Quiet::Drop),
             _ => None,
         }
     }
@@ -516,9 +619,28 @@ impl Cmd {
             #[cfg(feature = "ai")]
             Self::Ai(cmd) => cmd.log_config(settings),
 
+            // To a file only, because the causes of a failed conversion would only alarm the user.
+            Self::Config(cmd) if cmd.turns_smolqlite() => Some(LogConfig {
+                file: logs::FileConfig::from_settings(&settings.logs, &settings.logs.ai),
+                stderr: None,
+            }),
+
             Self::Internal(cmd) => cmd.log_config(),
 
+            Self::Wrapped { .. } => Some(wrapped::log_config()),
+
+            _ if self.is_desktop_capture_login() => None,
+
             _ => Some(LogConfig::stderr_only()),
+        }
+    }
+
+    /// Returns whether this is the `desktop-capture login` that a session's login runs.
+    const fn is_desktop_capture_login(&self) -> bool {
+        match self {
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(cmd) => cmd.is_login(),
+            _ => false,
         }
     }
 }
@@ -542,6 +664,7 @@ mod tests {
     #[cfg_attr(feature = "sync", case::login(&["login", "-u", "u", "--password", SECRET]))]
     #[cfg_attr(feature = "sync", case::login_key(&["login", "-u", "u", "--key", SECRET]))]
     #[cfg_attr(feature = "sync", case::login_totp(&["login", "-u", "u", "--totp-code", SECRET]))]
+    #[cfg_attr(feature = "sync", case::login_token(&["login", "--token", SECRET]))]
     #[cfg_attr(feature = "sync", case::register(&["register", "-u", "u", "--password", SECRET]))]
     #[cfg_attr(feature = "sync", case::account_login(&["account", "login", "--password", SECRET]))]
     #[cfg_attr(feature = "sync", case::delete(&["account", "delete", "--password", SECRET]))]
@@ -558,6 +681,31 @@ mod tests {
         let cli = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()))
             .expect("the argv parses");
         assert!(!format!("{:?}", cli.cmd).contains(SECRET));
+    }
+
+    /// A token already names the account, so credentials for another one are a mistake.
+    #[cfg(feature = "sync")]
+    #[rstest]
+    #[case::username(&["--username", "u"])]
+    #[case::password(&["--password", SECRET])]
+    #[case::totp_code(&["--totp-code", "123456"])]
+    fn login_token_conflicts_with_credentials(#[case] credentials: &[&str]) {
+        let args = ["atuin", "login", "--token", SECRET].iter().chain(credentials);
+        let err = Cli::try_parse_from(args).expect_err("the flags conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// `--style` decides the whole output, so a flag that shapes the template output conflicts.
+    #[rstest]
+    #[case::list_human(&["history", "list", "--style", "json", "--human"])]
+    #[case::last_human(&["history", "last", "--style", "json", "--human"])]
+    #[case::search_human(&["search", "--style", "json", "--human"])]
+    #[case::search_delete(&["search", "--style", "json", "--delete", "ls"])]
+    #[case::search_delete_it_all(&["search", "--style", "json", "--delete-it-all"])]
+    fn style_conflicts_with_template_flags(#[case] args: &[&str]) {
+        let err = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()))
+            .expect_err("the flags conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// `atuin resume`, `atuin threads resume` and (as it was) `atuin ai resume` take the same.

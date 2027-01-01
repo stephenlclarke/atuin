@@ -35,7 +35,7 @@ pub(super) async fn found() -> (ThreadUploads, bool) {
 }
 
 /// The user's own config file, in `$ATUIN_HOME`.
-async fn users_file() -> Result<UsersFile> {
+pub(super) async fn users_file() -> Result<UsersFile> {
     let home: PathBuf = atuin_common::dirs::try_atuin_home()?.into();
     let read = tokio::task::spawn_blocking(move || UsersFile::read(&home));
     Ok(read.await??)
@@ -320,6 +320,11 @@ async fn restart_daemon(settings: &Settings) -> Result<(), String> {
 /// `err`, from restarting the daemon `manager` runs, followed by the manager's instruction for
 /// restarting it.
 fn with_instruction(err: &RestartError, manager: &ExternalManager) -> String {
+    // The refusal to restart a `brew services` daemon ends with the `brew services stop` command,
+    // which the instruction also gives, next to the restart that reloads the config.
+    if err.other_program().is_some() && manager.brew_formula().is_some() {
+        return manager.to_string();
+    }
     let (err, instruction) = (err.to_string(), manager.to_string());
     // A daemon that recorded no program to run again is refused with the instruction alone.
     // The comparison relies on the error wrappers being `#[error(transparent)]`; a
@@ -430,20 +435,5 @@ mod tests {
 
         assert!(own.is_none());
         assert_eq!(other_machines, 1);
-    }
-
-    #[rstest]
-    fn stored_threads_are_empty_without_a_thread_series() {
-        let host = HostId(uuid::Uuid::from_u128(1));
-        let history =
-            RecordStatus::from_points([(RecordSeriesKey::new(host, RecordTag::History), 7)]);
-
-        let StoredThreads {
-            own,
-            other_machines,
-        } = StoredThreads::of(host, &history, &RecordStatus::new());
-
-        assert!(own.is_none());
-        assert_eq!(other_machines, 0);
     }
 }

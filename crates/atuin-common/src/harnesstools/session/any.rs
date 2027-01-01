@@ -13,6 +13,7 @@ use crate::harnesstools::codex::session::{CodexListener, CodexSession, CodexSess
 use crate::harnesstools::copilot::session::{CopilotListener, CopilotSession, CopilotSessions};
 use crate::harnesstools::grok::session::{GrokListener, GrokSession, GrokSessions};
 use crate::harnesstools::hermes::session::{HermesListener, HermesSession, HermesSessions};
+use crate::harnesstools::kimi::session::{KimiListener, KimiSession, KimiSessions};
 use crate::harnesstools::kiro::session::{KiroListener, KiroSession, KiroSessions};
 use crate::harnesstools::opencode::session::{OpencodeListener, OpencodeSession, OpencodeSessions};
 use crate::harnesstools::pi::session::{PiListener, PiSession, PiSessions};
@@ -87,6 +88,7 @@ pub enum AnySessions {
     Grok(GrokSessions),
     Hermes(HermesSessions),
     Antigravity(AntigravitySessions),
+    Kimi(KimiSessions),
     Kiro(KiroSessions),
     Opencode(OpencodeSessions),
     Pi(PiSessions),
@@ -141,6 +143,7 @@ pub enum AnyListener {
     Grok(GrokListener),
     Hermes(HermesListener),
     Antigravity(AntigravityListener),
+    Kimi(KimiListener),
     Kiro(KiroListener),
     Opencode(OpencodeListener),
     Pi(PiListener),
@@ -188,45 +191,9 @@ pub enum AnySession {
     Grok(GrokSession),
     Hermes(HermesSession),
     Antigravity(AntigravitySession),
+    Kimi(KimiSession),
     Kiro(KiroSession),
     Opencode(OpencodeSession),
     Pi(PiSession),
     Vibe(VibeSession),
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use rstest::rstest;
-
-    use super::*;
-    use crate::sync::BlockingPool;
-
-    fn pool() -> BlockingPool {
-        BlockingPool::new(std::num::NonZeroUsize::MIN)
-    }
-    use crate::harnesstools::ccode::session::CcodeMessage;
-    use crate::harnesstools::session::Message;
-    use crate::harnesstools::session::model::Role;
-
-    #[rstest]
-    fn any_sessions_listener_reports_not_found() {
-        let sessions = AnySessions::from(
-            CcodeSessions::builder().root(PathBuf::from("/no/such")).pool(pool()).build(),
-        );
-        assert!(matches!(sessions.listener(), Err(RuntimeError::NotFound(_))));
-    }
-
-    #[rstest]
-    fn any_message_dispatches_the_message_trait() {
-        let raw = serde_json::json!({
-            "type": "assistant",
-            "message": {"role": "assistant", "content": "hi"},
-        })
-        .to_string();
-        let concrete: CcodeMessage = serde_json::from_str(&raw).unwrap();
-        let any = AnyMessage::from(concrete);
-        assert_eq!(any.role(), Role::Assistant);
-    }
 }

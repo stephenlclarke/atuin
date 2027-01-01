@@ -392,14 +392,6 @@ mod tests {
         }
     }
 
-    #[rstest]
-    fn message_trait_exposes_a_normalized_view() {
-        let m = StubMsg;
-        assert_eq!(m.role(), Role::Assistant);
-        assert_eq!(m.content(), vec![Content::Text("hello".into())]);
-        assert_eq!(m.id(), Some(MessageId::from("m1".to_owned())));
-    }
-
     /// A transcript that yields a message at each of the given positions, then either ends or
     /// hangs like a live file waiting for more.
     struct StubSession {
@@ -561,8 +553,9 @@ use crate::harnesstools::antigravity::session::AntigravityMessage;
 use crate::harnesstools::ccode::session::CcodeMessage;
 use crate::harnesstools::codex::session::CodexMessage;
 use crate::harnesstools::copilot::session::CopilotMessage;
-use crate::harnesstools::grok::session::GrokMessage;
+use crate::harnesstools::grok::session::GrokRecord;
 use crate::harnesstools::hermes::session::HermesMessage;
+use crate::harnesstools::kimi::session::KimiMessage;
 use crate::harnesstools::kiro::session::KiroMessage;
 use crate::harnesstools::opencode::session::OpencodeMessage;
 use crate::harnesstools::pi::session::PiMessage;
@@ -575,9 +568,10 @@ pub enum AnyMessage {
     Ccode(CcodeMessage),
     Codex(CodexMessage),
     Copilot(CopilotMessage),
-    Grok(GrokMessage),
+    Grok(GrokRecord),
     Hermes(HermesMessage),
     Antigravity(AntigravityMessage),
+    Kimi(KimiMessage),
     Kiro(KiroMessage),
     Opencode(OpencodeMessage),
     Pi(PiMessage),

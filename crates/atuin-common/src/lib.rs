@@ -1,11 +1,11 @@
 #![deny(unsafe_code)]
 
-#[cfg(feature = "ansi")]
-pub mod ansi;
 #[cfg(feature = "os")]
 pub mod atuin_exe;
 #[cfg(feature = "cli-reference")]
 pub mod cli_reference;
+pub mod collections;
+pub mod color;
 #[cfg(feature = "config")]
 pub mod config;
 #[cfg(feature = "db")]
@@ -14,12 +14,14 @@ pub mod dirs;
 pub mod docs;
 pub mod encryption;
 pub mod env;
+pub mod error;
 pub mod executable;
 pub mod filter;
 pub mod fs;
 pub mod futures;
 #[cfg(feature = "ai")]
 pub mod harnesstools;
+pub mod homebrew;
 pub mod i18n;
 #[cfg(feature = "io")]
 pub mod io;
@@ -28,7 +30,9 @@ pub mod logs;
 pub mod num;
 #[cfg(feature = "os")]
 pub mod os;
+pub mod panic;
 pub mod path;
+pub mod quote;
 pub mod range;
 pub mod rmp;
 pub mod secrets;
@@ -36,6 +40,10 @@ pub mod shell;
 pub mod slice;
 pub mod string;
 pub mod sync;
+#[cfg(feature = "os")]
+pub mod termemu;
+#[cfg(feature = "terminal")]
+pub mod terminal;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 pub mod time;

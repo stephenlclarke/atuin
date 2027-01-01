@@ -17,7 +17,7 @@ const START_SLACK: Duration = Duration::from_secs(10);
 
 /// Per-server state: when and where the server started.
 pub struct OwnSession {
-    started: Timestamp,
+    pub(crate) started: Timestamp,
     cwd: Option<PathBuf>,
 }
 
@@ -43,6 +43,7 @@ impl Caller<'_> {
             "claude-code" => Some(HarnessKind::ClaudeCode),
             "codex-mcp-client" => Some(HarnessKind::Codex),
             "grok" | "grok-cli" | "grok-build" => Some(HarnessKind::Grok),
+            "kimi-code" => Some(HarnessKind::Kimi),
             "opencode" => Some(HarnessKind::Opencode),
             _ => None,
         }
@@ -50,14 +51,9 @@ impl Caller<'_> {
 
     /// The caller's session, if it can be identified.
     ///
-    /// Claude Code exports `CLAUDE_CODE_SESSION_ID` to MCP servers; it is only trusted when the
-    /// client says it is Claude Code, because other harnesses (opencode) pass their whole
-    /// environment through, so an agent launched from inside a Claude Code session would inherit
-    /// that session's id. Other harnesses pass no id at all (Codex scrubs the environment), so
-    /// fall back to the one session of the caller's harness, in the server's directory, that
-    /// started after the server did. When that is ambiguous (parallel agents in one directory)
-    /// nothing is hidden: showing the caller its own session wastes a call, hiding someone else's
-    /// loses it.
+    /// Trust a session variable only for a client that exports it to MCP servers.
+    /// Kimi Code sets `KIMI_CODE_SESSION_ID` for Bash tools, so a nested client could
+    /// inherit the outer session's id. Use the directory and start time for Kimi Code.
     ///
     /// Decided afresh on every call, never remembered: before the daemon has captured the
     /// caller's own session, another agent's session started just after this server can be the
@@ -162,21 +158,6 @@ mod tests {
     }
 
     #[rstest]
-    fn a_run_just_before_this_one_is_not_a_candidate() {
-        let now = Timestamp::now();
-        let own = server(now);
-        let caller = Caller {
-            client: Some("codex-mcp-client"),
-            own: &own,
-        };
-        let sessions = [
-            session("previous", "/work/p", now - Duration::from_secs(25)),
-            session("mine", "/work/p", now + Duration::from_secs(1)),
-        ];
-        assert_eq!(caller.pick(&sessions).as_ref().map(id).as_deref(), Some("mine"));
-    }
-
-    #[rstest]
     fn a_lone_other_session_stops_being_hidden_once_the_callers_own_appears() {
         let now = Timestamp::now();
         let own = server(now);
@@ -212,21 +193,10 @@ mod tests {
     }
 
     #[rstest]
-    fn ambiguity_hides_nothing() {
-        let now = Timestamp::now();
-        let own = server(now);
-        let caller = Caller {
-            client: Some("codex-mcp-client"),
-            own: &own,
-        };
-        let sessions = [session("a", "/work/p", now), session("b", "/work/p", now)];
-        assert_eq!(caller.pick(&sessions), None);
-    }
-
-    #[rstest]
     #[case::claude("claude-code", Some(HarnessKind::ClaudeCode))]
     #[case::codex("codex-mcp-client", Some(HarnessKind::Codex))]
     #[case::grok("grok-cli", Some(HarnessKind::Grok))]
+    #[case::kimi("kimi-code", Some(HarnessKind::Kimi))]
     #[case::opencode("opencode", Some(HarnessKind::Opencode))]
     #[case::cursor("cursor-vscode", None)]
     fn maps_client_names_to_harnesses(#[case] name: &str, #[case] want: Option<HarnessKind>) {

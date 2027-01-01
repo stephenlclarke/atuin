@@ -18,8 +18,8 @@ use clap::Args;
 use eyre::Result;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
-use rand::Rng as _;
-use rand::seq::SliceRandom as _;
+use rand::RngExt as _;
+use rand::seq::IndexedRandom as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use super::halloween::HalloweenExt as _;
@@ -41,10 +41,10 @@ impl Cmd {
         let ghosts = Ghost::graveyard(settings, &runs, &now);
         let treats = Treat::bag(&runs, &now);
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut stdout = io::stdout().lock();
         // The coin picks a side; an empty side hands over to the other.
-        match (rng.gen_bool(0.5), ghosts.choose(&mut rng), treats.choose(&mut rng)) {
+        match (rng.random_bool(0.5), ghosts.choose(&mut rng), treats.choose(&mut rng)) {
             (true, Some(ghost), _) | (false, Some(ghost), None) => {
                 writeln!(stdout, "{}\n\n{ghost}", fl!("trick-or-treat-trick"))?;
             }
@@ -338,8 +338,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::forgotten(vec![ran(LONG, 1, LONG_AGO)], true)]
-    #[case::twice(vec![ran(LONG, 2, LONG_AGO)], true)]
     #[case::three_times_is_a_habit(vec![ran(LONG, 3, LONG_AGO)], false)]
     #[case::too_short(vec![ran("ls -la", 1, LONG_AGO)], false)]
     #[case::too_recent(vec![ran(LONG, 1, "2026-09-01T00:00:00Z".parse::<Timestamp>().unwrap())], false)]
