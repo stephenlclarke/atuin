@@ -103,6 +103,10 @@ class Sync(Sandbox):
         history = receiver.cli("history", "list")
         self.assertEqual(history.count("first-marker"), 1)
         self.assertEqual(history.count("next-marker"), 1)
+        receiver.record("echo return-marker")
+        receiver.cli("sync")
+        self.cli("sync")
+        self.assertIn("echo return-marker", self.cli("history", "list"))
         receiver.cli("logout")
         self.assertIn("not logged in", receiver.cli("status", fails=True))
 
