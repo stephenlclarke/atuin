@@ -134,8 +134,11 @@ const isSubagent = ({ parent, parent_kind: kind }: Lineage): boolean =>
   kind === 'subagent' || (parent !== undefined && parent !== null && (kind === undefined || kind === null))
 
 /** A thread as its agent and the instant it started. Octavo and the local capture agree on both. */
-const startKey = ({ harness, started_at }: { harness: string | null; started_at: string | null }): string =>
-  `${harness ?? ''}@${started_at === null ? '' : Date.parse(started_at)}`
+function startKey({ harness, started_at }: { harness: string | null; started_at: string | null }): string | undefined {
+  if (!harness || !started_at) return undefined
+  const time = Date.parse(started_at)
+  return Number.isFinite(time) ? `${harness}@${time}` : undefined
+}
 
 interface Captured {
   thread: LocalThread
@@ -186,7 +189,7 @@ export class CapturedThreads {
   /** The agent and the start of every thread of `conversations`, which is how Octavo knows each copy. */
   startsOf(conversations: ReadonlySet<string>): Set<string> {
     const threads = [...this.#byId.values()].filter(one => conversations.has(one.conversation))
-    return new Set(threads.map(one => startKey(one.thread)))
+    return new Set(threads.map(one => startKey(one.thread)).filter(key => key !== undefined))
   }
 }
 
@@ -316,8 +319,9 @@ export class TeamMatches {
     const conversations = new Set<string>()
     const found: LocalFound[] = []
     for (const { thread, line } of this.#found) {
-      if (username === null || thread.owner !== username || known.has(startKey(thread))) continue
-      const local = captured.atStart(startKey(thread))
+      const start = startKey(thread)
+      if (username === null || thread.owner !== username || start === undefined || known.has(start)) continue
+      const local = captured.atStart(start)
       if (local === undefined || conversations.has(local.conversation)) continue
       conversations.add(local.conversation)
       const title = captured.thread(local.conversation)?.title ?? local.thread.title
@@ -335,7 +339,8 @@ export class TeamMatches {
     const kept: TeamFound[] = []
     for (const one of this.#found) {
       const { thread } = one
-      const isKnown = username !== null && thread.owner === username && known.has(startKey(thread))
+      const start = startKey(thread)
+      const isKnown = username !== null && thread.owner === username && start !== undefined && known.has(start)
       if (isKnown || kept.some(other => isCopy(other.thread, thread))) continue
       kept.push(one)
     }
