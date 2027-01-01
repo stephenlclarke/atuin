@@ -3,6 +3,7 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use atuin_client::database::Sqlite;
+use atuin_client::history::HistoryId;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
 use atuin_common::encryption::paseto_v4;
@@ -232,26 +233,24 @@ impl Cmd {
     ) -> Result<()> {
         let mut stdin = std::io::stdin();
         let script_content = if let Some(count_opt) = new_script.last {
-            // Get the last N commands from history, plus 1 to exclude the command that runs this script
-            let count = count_opt.unwrap_or(1) + 1; // Add 1 to the count to exclude the current command
+            // Only the hook knows which entry belongs to this invocation. Another shell
+            // may already have written a newer command.
+            let running = atuin_common::env::var("ATUIN_HISTORY_ID")
+                .ok()
+                .and_then(|id| id.parse::<HistoryId>().ok());
+            let count = count_opt.unwrap_or(1);
+            let limit = count
+                .checked_add(usize::from(running.is_some()))
+                .filter(|n| i64::try_from(*n).is_ok())
+                .ok_or_eyre("history count is too large")?;
             let context = atuin_client::database::current_context(settings).await?;
-
-            // Get the last N+1 commands, filtering by the default mode
             let filters = [settings.default_filter_mode(context.vcs_root.is_some())];
-
             let mut history =
-                history_db.list(filters, &context, Some(count), false, false, None).await?;
-
-            // Reverse to get chronological order
+                history_db.list(filters, &context, Some(limit), false, false, None).await?;
+            history.retain(|entry| Some(&entry.id) != running.as_ref());
+            history.truncate(count);
             history.reverse();
-
-            // Skip the most recent command (which would be the atuin scripts new command itself)
-            if !history.is_empty() {
-                history.pop(); // Remove the most recent command
-            }
-
-            // Format the commands into a script
-            let commands: Vec<String> = history.iter().map(|h| h.command.clone()).collect();
+            let commands: Vec<_> = history.iter().map(|entry| entry.command.as_str()).collect();
 
             if commands.is_empty() {
                 bail!("No commands found in history");
