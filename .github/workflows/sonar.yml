@@ -101,7 +101,17 @@ jobs:
           done
       - name: Export workspace coverage
         run: |
-          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/atuin.lcov"
+          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/raw.lcov"
+          # The atlas loop can run billions of times. Sonar reads line hits as
+          # signed 32-bit integers. Keep every line and its covered state.
+          awk -F, '
+            /^SF:/ { source = substr($0, 4) }
+            /^DA:[0-9]+,[0-9]+(,|$)/ && $2 + 0 > 2147483647 {
+              print "Capping LCOV hits for", source, $1, $2 > "/dev/stderr"
+              sub(/,[0-9]+/, ",2147483647")
+            }
+            { print }
+          ' "$RUNNER_TEMP/raw.lcov" > "$RUNNER_TEMP/atuin.lcov"
           grep -qE '^DA:[0-9]+,[1-9]' "$RUNNER_TEMP/atuin.lcov"
       - name: Verify the project uses the previous version as its baseline
         env:
