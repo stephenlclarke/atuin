@@ -22,9 +22,6 @@ use crate::reel::view::ReelView;
 use crate::size::{Grid, PixelSize, SizeError};
 use crate::spec::FrameSpec;
 
-/// How long the GPU may take to start; stills have no parent waiting on them.
-const GPU_BUDGET: Duration = Duration::from_secs(10);
-
 #[derive(Debug, thiserror::Error)]
 enum StillError {
     #[error(transparent)]
@@ -75,7 +72,7 @@ fn stills(args: &StillsArgs) -> Result<(), StillError> {
     let grid = grid(&args.grid).ok_or_else(|| StillError::Grid(args.grid.clone()))?;
     let now = Instant::now();
     let gpu = gpu::start(GpuOptions {
-        deadline: now.checked_add(GPU_BUDGET).unwrap_or(now),
+        deadline: now.checked_add(super::render_budget(args.software)).unwrap_or(now),
         allow_software: args.software,
         debug: false,
     })?;

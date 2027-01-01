@@ -27,9 +27,6 @@ use crate::sixel::Dither;
 use crate::size::{Grid, SizeError};
 use crate::term::Zlib;
 
-/// How long the GPU may take to start; nobody waits on these subcommands.
-const GPU_BUDGET: Duration = Duration::from_secs(10);
-
 #[derive(Debug, thiserror::Error)]
 enum DemoError {
     #[error(transparent)]
@@ -88,10 +85,10 @@ fn finish(command: &str, done: Result<u8, DemoError>) -> u8 {
     })
 }
 
-fn start_gpu(allow_software: bool) -> Result<gpu::Gpu, GpuError> {
+fn start_gpu(allow_software: bool, budget: Duration) -> Result<gpu::Gpu, GpuError> {
     let now = Instant::now();
     gpu::start(GpuOptions {
-        deadline: now.checked_add(GPU_BUDGET).unwrap_or(now),
+        deadline: now.checked_add(budget).unwrap_or(now),
         allow_software,
         debug: false,
     })
@@ -118,7 +115,7 @@ fn demo_on_terminal(args: &DemoArgs) -> Result<u8, DemoError> {
     super::parent::log_to_file();
     let (start, scenes, reports) = read_fixture(&args.film)?;
     let fps = Fps::new(args.fps)?;
-    let gpu = start_gpu(false)?;
+    let gpu = start_gpu(false, super::render_budget(false))?;
     #[expect(clippy::disallowed_methods, reason = "a developer subcommand without settings")]
     let hints = Hints::from_lookup(|name| std::env::var_os(name));
     let backend = match args.backend {
@@ -203,7 +200,7 @@ fn record_frames(args: &RecordArgs) -> Result<u8, DemoError> {
         reports,
     };
     let mut sink = Files::create(args.png_dir.clone(), extension(target.format))?;
-    let gpu = start_gpu(args.software)?;
+    let gpu = start_gpu(args.software, super::render_budget(args.software))?;
     let now = Instant::now();
     let mut reel = Reel::new(start, now);
     if let Some(scenes) = scenes {
@@ -335,7 +332,7 @@ fn probe_json() -> Result<u8, DemoError> {
             "hint": unsupported.hint(),
         }),
     };
-    let gpu = match start_gpu(true) {
+    let gpu = match start_gpu(true, super::render_budget(false)) {
         Ok(gpu) => json!({
             "label": gpu.info().label(),
             "name": gpu.info().name,

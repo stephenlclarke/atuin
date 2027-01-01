@@ -19,6 +19,16 @@ use atuin_wrapped_film::wire::{
 use crate::cli::PlayArgs;
 use crate::term::Unsupported;
 
+/// Software Vulkan has to compile the shaders on the CPU. Offline studio
+/// renders can wait for that cold start without delaying a terminal session.
+const fn render_budget(software: bool) -> std::time::Duration {
+    std::time::Duration::from_secs(if software {
+        90
+    } else {
+        10
+    })
+}
+
 /// Runs the side-car for the parent on stdin and stdout; the exit status of design 01 §1.6.
 #[cfg(unix)]
 pub(crate) fn play(args: &PlayArgs) -> u8 {
