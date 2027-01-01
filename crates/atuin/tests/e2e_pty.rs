@@ -622,3 +622,43 @@ fn setup_imports_only_after_confirmation(#[case] apply: bool, #[case] import: bo
     assert_eq!(contents.contains("atuin init bash"), apply, "{contents}");
     assert_eq!(history_lines(&env).contains("setup-test-command"), import);
 }
+
+#[rstest]
+#[case::selected("delete", false, 1)]
+#[case::inspector("delete", true, 1)]
+#[case::all_runs("delete-all", false, 0)]
+fn deleting_a_result_keeps_unrelated_history(
+    #[case] action: &str,
+    #[case] inspect: bool,
+    #[case] remaining: usize,
+) {
+    let env = FreshEnv::new();
+    let keymap = bind_ctrl_t(action);
+    env.write_config(&format!("inline_height = 0\n{keymap}"));
+    let target = format!("echo {}", marker());
+    for command in [target.as_str(), "echo keep-me", &target] {
+        env.record(command, SESSION, env.home());
+    }
+    let vars = BTreeMap::from([("ATUIN_SESSION".into(), SESSION.into())]);
+    let mut term = PtyShell::spawn(
+        Path::new(env!("CARGO_BIN_EXE_atuin")),
+        &["search".into(), "--interactive".into()],
+        &env,
+        &vars,
+    );
+    term.wait_for(&target);
+    if inspect {
+        term.send(CTRL_O);
+        term.wait_for("[r] Runs");
+        term.send(b"tsor");
+        term.resize(33, 90);
+        term.wait_for("[r] Runs");
+    }
+    term.send(CTRL_T);
+    wait_until("the chosen history entries to be removed", || {
+        history_lines(&env).matches(&target).count() == remaining
+    });
+    term.send(b"\x1b");
+    assert!(term.wait_for_exit().success());
+    assert!(history_lines(&env).contains("echo keep-me"));
+}
