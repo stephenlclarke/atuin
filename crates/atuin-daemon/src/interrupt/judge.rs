@@ -670,30 +670,84 @@ mod tests {
 
     #[cfg(unix)]
     #[rstest]
+    #[case(HarnessName::Agy, "agy")]
+    #[case(HarnessName::ClaudeCode, "claude")]
+    #[case(HarnessName::Codex, "codex")]
+    #[case(HarnessName::Opencode, "opencode")]
+    #[case(HarnessName::Unknown, "agy")]
     #[tokio::test]
-    async fn agy_receives_private_context_only_on_stdin() {
+    async fn auto_prefers_the_sessions_judge_and_keeps_context_off_the_command_line(
+        #[case] harness: HarnessName,
+        #[case] expected: &str,
+    ) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-
-        let exe = std::env::current_exe().unwrap();
-        let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let script = tmp.path().join("agy");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
+        let exe = std::env::current_exe()?;
+        let dir = tempfile::tempdir_in(exe.parent().unwrap())?;
+        let stub = |name: &str| -> Result<String> {
+            let script = dir.path().join(name);
+            std::fs::write(
+                &script,
+                r#"#!/bin/sh
 case "$*" in *private-canary*) exit 1 ;; esac
 grep -q private-canary || exit 2
-echo '{"response":"ok"}'
+case "${0##*/}" in
+  agy) echo '{"response":"agy"}' ;;
+  claude) echo '{"result":"claude"}' ;;
+  codex) echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex"}}' ;;
+  opencode) echo '{"part":{"type":"text","text":"opencode"}}' ;;
+esac
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut config = CliJudgeConfig::from_settings_and_env("agy", None, Duration::from_secs(3));
-        config.agy_bin = script.to_string_lossy().into_owned();
-        let result = CliJudgeBackend::new(config)
-            .run_one(ConcreteBackend::Agy, "private-canary")
-            .await
-            .unwrap();
-        assert_eq!(result.text, "ok");
+            )?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+            Ok(script.to_string_lossy().into_owned())
+        };
+        let mut config =
+            CliJudgeConfig::from_settings_and_env("auto", None, Duration::from_secs(5));
+        config.backend = BackendKind::Auto;
+        config.agy_bin = stub("agy")?;
+        config.claude_bin = stub("claude")?;
+        config.codex_bin = stub("codex")?;
+        config.opencode_bin = stub("opencode")?;
+        let judge = CliJudgeBackend::new(config);
+        assert_eq!(judge.name(), "auto");
+        assert_eq!(judge.judge("private-canary", harness).await?.text, expected);
+        std::fs::remove_file(dir.path().join(expected))?;
+        let alternate = judge.judge("private-canary", harness).await?;
+        assert_eq!(
+            alternate.text,
+            if expected == "claude" {
+                "agy"
+            } else {
+                "claude"
+            }
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(BackendKind::Agy, ConcreteBackend::Agy)]
+    #[case(BackendKind::Claude, ConcreteBackend::Claude)]
+    #[case(BackendKind::Codex, ConcreteBackend::Codex)]
+    #[case(BackendKind::Opencode, ConcreteBackend::Opencode)]
+    fn a_configured_judge_never_falls_back(
+        #[case] kind: BackendKind,
+        #[case] expected: ConcreteBackend,
+    ) {
+        let mut config =
+            CliJudgeConfig::from_settings_and_env("auto", None, Duration::from_secs(1));
+        config.backend = kind;
+        assert_eq!(CliJudgeBackend::new(config).pick_order(HarnessName::Unknown), [expected]);
+    }
+
+    #[rstest]
+    fn opencode_joins_text_parts_and_ignores_non_text_events() {
+        let raw = r#"non-json
+
+{"part":{"type":"text","text":"first"}}
+{"part":{"type":"tool","text":"hidden"}}
+{"text":"second"}"#;
+        assert_eq!(extract_opencode_response(raw), "first\nsecond");
+        assert_eq!(extract_opencode_response(" plain text \n"), "plain text");
     }
 
     #[cfg(unix)]
