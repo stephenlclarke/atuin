@@ -15,7 +15,7 @@
     // the mkdocs-redirects stubs chain mapped stragglers on to their new home.
     var LEGACY_PREFIXES = ["cli", "guide", "configuration", "reference", "self-hosting", "ai"];
     var first = window.location.pathname.split("/")[1];
-    if (LEGACY_PREFIXES.indexOf(first) !== -1) {
+    if (LEGACY_PREFIXES.includes(first)) {
       window.location.replace(
         "/latest" + window.location.pathname + window.location.search + window.location.hash
       );
