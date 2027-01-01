@@ -175,6 +175,29 @@ macro_rules! login_flag {
     };
 }
 
+// Build vendor examples from public format prefixes and fixed-width dummy fields.
+// No issued token is needed to test recognition or the byte offsets of a match.
+#[cfg(test)]
+macro_rules! example36 {
+    ($prefix:literal) => {
+        concat!($prefix, "TestOnly", "Ab12Ab12Ab12Ab12", "Ab12Ab12Ab12")
+    };
+}
+
+#[cfg(test)]
+macro_rules! example_gitlab {
+    () => {
+        concat!("glpat-", "TestOnly", "Ab12Ab12Ab12")
+    };
+}
+
+#[cfg(test)]
+macro_rules! example_slack {
+    ($prefix:literal) => {
+        concat!($prefix, "01234567890-", "01234567890-", "TestOnly", "Ab12Ab12Ab12Ab12")
+    };
+}
+
 /// Every credential shape Atuin recognises.
 static SECRET_PATTERNS: &[Pattern] = &[
     Pattern {
@@ -277,10 +300,10 @@ static SECRET_PATTERNS: &[Pattern] = &[
         regex: "(?<secret>ghp_[a-zA-Z0-9]{36})",
         prefilter: None,
         literals: Literals::Exact(&["ghp_"]),
-        // legit, I expired it
+        // Synthetic examples keep the vendor lengths and character classes.
         #[cfg(test)]
         tests: &[Test {
-            input: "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",
+            input: example36!("ghp_"),
             redacted: REDACTED,
         }],
     },
@@ -296,9 +319,8 @@ static SECRET_PATTERNS: &[Pattern] = &[
                 input: "gh1_1234567890abcdefghijk_1234567890abcdefghijklmnopqrstuvwxyz1234567890abcdefghijklm",
                 redacted: REDACTED,
             },
-            // also legit, also expired
             Test {
-                input: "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",
+                input: concat!("github_pat_", "0TestOnlyAb12Ab12Ab12C", "_", example36!(""), "01234567890123456789End"),
                 redacted: REDACTED,
             },
         ],
@@ -377,7 +399,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         literals: Literals::Exact(&["glpat-"]),
         #[cfg(test)]
         tests: &[Test {
-            input: "glpat-RkE_BG5p_bbjML21WSfy",
+            input: example_gitlab!(),
             redacted: REDACTED,
         }],
     },
@@ -388,7 +410,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         literals: Literals::Exact(&["xoxb-"]),
         #[cfg(test)]
         tests: &[Test {
-            input: "xoxb-17653672481-19874698323-pdFZKVeTuE8sk7oOcBrzbqgy",
+            input: example_slack!("xoxb-"),
             redacted: REDACTED,
         }],
     },
@@ -399,7 +421,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         literals: Literals::Exact(&["xoxp-"]),
         #[cfg(test)]
         tests: &[Test {
-            input: "xoxp-17653672481-19874698323-pdFZKVeTuE8sk7oOcBrzbqgy",
+            input: example_slack!("xoxp-"),
             redacted: REDACTED,
         }],
     },
@@ -452,7 +474,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         literals: Literals::Exact(&["nfp_", "nfc_", "nfo_", "nfu_", "nfb_"]),
         #[cfg(test)]
         tests: &[Test {
-            input: "nfp_nBh7BdJxUwyaBBwFzpyD29MMFT6pZ9wq5634",
+            input: example36!("nfp_"),
             redacted: REDACTED,
         }],
     },
@@ -463,7 +485,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         literals: Literals::Exact(&["npm_"]),
         #[cfg(test)]
         tests: &[Test {
-            input: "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",
+            input: example36!("npm_"),
             redacted: REDACTED,
         }],
     },
@@ -474,7 +496,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         literals: Literals::Exact(&["pul-"]),
         #[cfg(test)]
         tests: &[Test {
-            input: "pul-683c2770662c51d960d72ec27613be7653c5cb26",
+            input: concat!("pul-", "0123456789abcdef", "0123456789abcdef", "01234567"),
             redacted: REDACTED,
         }],
     },
@@ -1274,7 +1296,7 @@ mod tests {
     #[case::assignment("AWS_SECRET_ACCESS_KEY=KEYDATA", true)]
     #[case::mere_mention_with_no_value("echo $AWS_SECRET_ACCESS_KEY", true)]
     #[case::login_without_arguments("atuin login", true)]
-    #[case::bare_credential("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", true)]
+    #[case::bare_credential(example36!("ghp_"), true)]
     #[case::kubectl_secret_literal(
         "kubectl create secret generic mysecret --from-literal=password=hunter2",
         true
@@ -1309,20 +1331,20 @@ mod tests {
         "export AZURE_A_KEY=**** AZURE_B_KEY=****"
     )]
     #[case::surrounding_text_survives(
-        "export TOKEN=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 # for ci",
+        concat!("export TOKEN=", example36!("ghp_"), " # for ci"),
         "export TOKEN=**** # for ci"
     )]
     // Splicing is by byte offset, so a multi-byte neighbour would panic on a mid-character span.
     #[case::multibyte_neighbours_survive(
-        "café ☕ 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 ☕ café",
+        concat!("café ☕ ", example36!("ghp_"), " ☕ café"),
         "café ☕ **** ☕ café"
     )]
     #[case::credential_at_the_very_start(
-        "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 is the token",
+        concat!(example36!("ghp_"), " is the token"),
         "**** is the token"
     )]
     #[case::two_credentials_on_separate_lines(
-        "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\nglpat-RkE_BG5p_bbjML21WSfy",
+        concat!(example36!("npm_"), "\n", example_gitlab!()),
         "****\n****"
     )]
     // Five stars is not the marker; it is a value, and comes out as the marker.
@@ -1973,7 +1995,7 @@ mod tests {
     #[case::group(r"pin: (?<secret>\d+)", "pin: 4242", "pin: ****")]
     #[case::with_builtin(
         r"ACME-[0-9]{6}",
-        "ACME-123456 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",
+        concat!("ACME-123456 ", example36!("ghp_")),
         "**** ****"
     )]
     #[case::nothing(r"ACME-[0-9]{6}", "nothing here", "nothing here")]

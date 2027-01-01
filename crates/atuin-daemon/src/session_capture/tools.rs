@@ -601,6 +601,8 @@ mod tests {
 
     use super::*;
 
+    const TEST_TOKEN: &str = concat!("ghp_", "TestOnly", "Ab12Ab12Ab12Ab12", "Ab12Ab12Ab12");
+
     fn kept(mut value: Value) -> Value {
         ToolCapture::Payloads.apply(&mut value, &CapturePolicy::default());
         value
@@ -668,7 +670,7 @@ mod tests {
     /// kept, its start and end redacted.
     #[rstest]
     fn an_output_too_long_to_redact_whole_is_clipped_not_dropped() {
-        let token = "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";
+        let token = TEST_TOKEN;
         let text = format!("{token} {}{token}", "atuin login ".repeat(REDACT_LIMIT / 12));
         assert!(text.len() > REDACT_LIMIT);
         let Value::String(kept) = kept(json!(text)) else {
@@ -681,7 +683,7 @@ mod tests {
     /// Wherever a long output is cut, no part of a secret across the cut is left behind.
     #[rstest]
     fn a_secret_across_a_cut_is_redacted_whole(#[values(0, 7, 20, 33)] shift: usize) {
-        let token = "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";
+        let token = TEST_TOKEN;
         let text = format!("{}{}", " ".repeat(shift), format!("{token} ").repeat(100_000));
         let Value::String(kept) = kept(json!(text)) else {
             panic!("still a string")
@@ -783,7 +785,7 @@ mod tests {
         #[case] tokens: usize,
         #[values(" ", "\n")] separator: &str,
     ) {
-        let token = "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";
+        let token = TEST_TOKEN;
         let text = format!("{token}{separator}").repeat(tokens);
         let Value::String(kept) = kept(json!(text)) else {
             panic!("still a string")
@@ -1023,7 +1025,7 @@ mod tests {
     /// into it, and redacted with the line keeping its side.
     #[rstest]
     fn a_token_starting_a_line_is_redacted() {
-        let token = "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";
+        let token = TEST_TOKEN;
         let mut kept = patch(&[" a", &format!("-{token}"), &format!("+{token}")]);
         assert!(ToolCapture::Payloads.apply_patch(&mut kept, &CapturePolicy::default()));
         let lines = &kept.files[0].hunks[0].lines;
