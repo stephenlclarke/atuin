@@ -2872,6 +2872,19 @@ mod tests {
         Expected::Unchanged,
         true
     )]
+    #[case::preserve_both_disabled_bindings(
+        Round {
+            lines: &[
+                InitLine { shell: Shell::Bash, flags: " --disable-ctrl-r" },
+                InitLine { shell: Shell::Zsh, flags: " --disable-up-arrow" },
+            ],
+            threads: false,
+            bind_ai_resume: true,
+            args: &["--no-threads"],
+        },
+        Expected::Unchanged,
+        true
+    )]
     #[case::one_shell_flag_turns_the_key_off_for_both(
         Round {
             lines: &[

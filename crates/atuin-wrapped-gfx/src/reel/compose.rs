@@ -1134,3 +1134,92 @@ fn extend<'f>(run: &mut RunView<'f>, placed: &PlacedGlyph<'f>, age: Option<Durat
         run.ages.push(age);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const fn rect(col: u16, row: u16, cols: u16, rows: u16) -> CellRect {
+        CellRect {
+            at: Cell { col, row },
+            cols,
+            rows,
+        }
+    }
+
+    #[rstest]
+    #[case::inside(80, 24, rect(2, 1, 8, 3))]
+    #[case::partial(7, 3, rect(2, 1, 5, 2))]
+    #[case::edge(2, 1, rect(2, 1, 0, 0))]
+    #[case::smaller(1, 0, rect(1, 0, 0, 0))]
+    fn clipping_keeps_cells_inside_the_screen(
+        #[case] cols: u16,
+        #[case] rows: u16,
+        #[case] expected: CellRect,
+    ) {
+        assert_eq!(clip(rect(2, 1, 8, 3), cols, rows), expected);
+    }
+
+    #[rstest]
+    #[case::empty("", 8, "")]
+    #[case::hidden("abc", 0, "")]
+    #[case::ellipsis_only("abc", 1, "")]
+    #[case::wide("界abc", 3, "界")]
+    #[case::combining("e\u{301}bc", 2, "e\u{301}")]
+    #[case::trim_break("one two", 5, "one")]
+    #[case::exact("界a", 3, "界a")]
+    fn labels_end_at_the_last_visible_grapheme(
+        #[case] label: &str,
+        #[case] limit: u16,
+        #[case] visible: &str,
+    ) {
+        let mut text = Text::plain(label, Role::Plain);
+        text.fit_on_one_line(limit);
+        assert!(text.width() <= limit);
+        assert_eq!(shown_label(label, &text), visible);
+    }
+
+    #[rstest]
+    fn wide_glyphs_use_two_cells_but_reveal_one_at_a_time() {
+        let text = Text::plain("界a", Role::Plain);
+        let glyphs = [0, 1].map(|index| PlacedGlyph {
+            at: Cell {
+                col: if index == 0 {
+                    3
+                } else {
+                    5
+                },
+                row: 2,
+            },
+            glyph: text.glyphs[index],
+            role: Role::Plain,
+            when: Timed {
+                segment: index,
+                at: Duration::ZERO,
+            },
+        });
+        assert_eq!(bounds(&[]), None);
+        assert_eq!(bounds(&glyphs), Some(rect(3, 2, 3, 1)));
+        let playhead = Playhead {
+            segment: 0,
+            elapsed: Duration::from_millis(50),
+        };
+        let rows = runs(&glyphs, |when| when.since(playhead));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].runs.len(), 1);
+        let run = &rows[0].runs[0];
+        assert_eq!(run.text, "界a");
+        assert_eq!(run.shown, 1);
+        assert_eq!(run.ages, [playhead.elapsed]);
+    }
+
+    #[rstest]
+    fn selection_bounds_include_both_rows_in_either_order() {
+        let left = rect(2, 5, 4, 1);
+        let right = rect(4, 3, 6, 2);
+        assert_eq!(union(left, right), rect(2, 3, 8, 3));
+        assert_eq!(union(right, left), union(left, right));
+    }
+}

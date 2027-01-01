@@ -2565,6 +2565,24 @@ mod tests {
     use crate::command::client::search::history_list::ListState;
     use crate::command::client::search::keybindings::Action;
 
+    #[cfg(unix)]
+    #[rstest]
+    #[case::just_fits(4, 6, 4, 6, 0)]
+    #[case::above_cursor(9, 3, 6, 3, 0)]
+    #[case::scroll_up(3, 9, 1, 9, 2)]
+    #[case::whole_screen(2, 12, 0, 10, 2)]
+    fn popup_placement_keeps_the_selection_on_screen(
+        #[case] cursor: u16,
+        #[case] height: u16,
+        #[case] top: u16,
+        #[case] visible: u16,
+        #[case] scroll: u16,
+    ) {
+        let (area, offset) = super::compute_popup_placement(cursor, 10, 80, height);
+        assert_eq!(area, ratatui::layout::Rect::new(0, top, 80, visible));
+        assert_eq!(offset, scroll);
+    }
+
     #[fixture]
     fn settings() -> Arc<Settings> {
         Arc::new(Settings::utc())
