@@ -679,3 +679,119 @@ impl Governor {
         self.render_over = 0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::term::KittyPlacement;
+
+    fn backend(medium: KittyMedium) -> Backend {
+        Backend::Kitty {
+            medium,
+            placement: KittyPlacement::Cells,
+            transient: Transient::Supported,
+        }
+    }
+
+    fn pacer(now: Instant) -> Pacer {
+        let ladder = Ladder::new(&backend(KittyMedium::SharedMemory), Route::Local, FenceKind::Da1);
+        Pacer::new(
+            PaceSetup {
+                route: Route::Local,
+                fence: FenceKind::Da1,
+                round_trip: Duration::ZERO,
+                max_fps: Fps::SIXTY,
+                ladder,
+            },
+            now,
+        )
+    }
+
+    #[rstest]
+    #[case(0, 1)]
+    #[case(1, 2)]
+    #[case(17, 3)]
+    #[case(1000, 4)]
+    fn remote_depth_is_bounded_and_rounds_up(#[case] millis: u64, #[case] expected: u32) {
+        let latency = Duration::from_millis(millis);
+        let interval = Duration::from_millis(16);
+        assert_eq!(depth(Route::Remote, FenceKind::Da1, latency, interval).get(), expected);
+        assert_eq!(depth(Route::Remote, FenceKind::Clock, latency, interval), LOCAL_DEPTH);
+    }
+
+    #[rstest]
+    fn a_late_wake_owes_one_frame_and_does_not_burst() {
+        let now = Instant::now();
+        let mut p = pacer(now);
+        let late = now + p.interval() * 4;
+        assert_eq!(p.tick(late).map(|due| due.missed), Some(4));
+        assert!(p.tick(late).is_none());
+        let full = p.depth().get();
+        assert_eq!(p.changed(late, 4, full).0, Room::Skip);
+        assert!(!p.take_owed(full));
+        assert!(p.take_owed(full - 1));
+        assert!(!p.take_owed(0));
+        p.restart(late);
+        assert_eq!(p.next_due(), late + p.interval());
+    }
+
+    #[rstest]
+    fn slow_frames_reduce_quality_and_sustained_headroom_restores_it() {
+        let now = Instant::now();
+        let mut p = pacer(now);
+        let initial = p.rung();
+        let slow = Duration::from_secs(1);
+        let step = (0..RENDER_OVER_FRAMES).find_map(|_| p.on_render(now, slow));
+        assert_eq!(step.map(|s| s.why), Some(StepReason::RenderTime));
+        assert_ne!(p.rung(), initial);
+        assert_eq!(initial.pixels, p.rung().pixels);
+        p.on_cost(now, Duration::from_millis(1));
+        for _ in 0..CLEAN_TICKS_TO_STEP_UP {
+            assert!(p.changed(now, 0, 0).1.is_none());
+        }
+        let step = p.changed(now + STEP_UP_AFTER_DOWN, 0, 0).1;
+        assert_eq!(step.map(|s| s.why), Some(StepReason::Headroom));
+        assert_eq!(p.rung(), initial);
+    }
+
+    #[rstest]
+    fn pressure_is_ignored_while_frozen_even_when_switching_transport() {
+        let now = Instant::now();
+        let mut p = pacer(now);
+        p.set_frozen(true);
+        let transport = backend(KittyMedium::Direct { zlib: Zlib::On });
+        p.set_ladder(Ladder::new(&transport, Route::Remote, FenceKind::Da1));
+        let slow = Duration::from_secs(1);
+        for _ in 0..COST_OVER_FRAMES {
+            assert!(p.on_cost(now, slow).is_none());
+            assert!(p.changed(now, 1, 0).1.is_none());
+        }
+        p.set_frozen(false);
+        let step = (0..COST_OVER_FRAMES).find_map(|_| p.on_cost(now, slow));
+        assert_eq!(step.map(|s| s.why), Some(StepReason::Latency));
+        assert_eq!(p.on_kitty_error(now).map(|s| s.why), Some(StepReason::KittyError));
+        assert_eq!(p.on_kitty_error(now).map(|s| s.why), Some(StepReason::KittyError));
+        assert!(p.rung().still);
+        assert!(p.on_kitty_error(now).is_none());
+        assert!(matches!(p.ambient(&transport), AmbientRate::Still));
+    }
+
+    #[rstest]
+    fn a_trial_counts_the_unanswered_frame_but_not_idle_time_between_frames() {
+        let now = Instant::now();
+        let mut trial = Trial::default();
+        assert_eq!(trial.on_answer(now, now), TrialVerdict::Pending);
+        let later = now + Duration::from_secs(30);
+        assert_eq!(
+            trial.on_answer(later, later + Duration::from_millis(20)),
+            TrialVerdict::Pending
+        );
+        assert!(matches!(trial.clone().expire(later, None), TrialVerdict::Pass { .. }));
+        assert!(matches!(
+            trial.expire(later + Duration::from_secs(10), Some(later)),
+            TrialVerdict::Fail { .. }
+        ));
+    }
+}

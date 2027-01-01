@@ -1825,3 +1825,122 @@ fn sine_in_out(t: f32) -> f32 {
 fn quad_out(t: f32) -> f32 {
     1.0 - (1.0 - t) * (1.0 - t)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use atuin_wrapped_film::wire::Prose;
+    use rstest::rstest;
+
+    use super::*;
+
+    // The CLI supplies the three demo films in the workspace coverage job. Replay
+    // the actual wire data with a synthetic clock so key timing is deterministic.
+    #[rstest]
+    #[case("typical", Key::Enter)]
+    #[case("agents", Key::Char('1'))]
+    #[case("artisan", Key::Enter)]
+    #[ignore = "requires the CLI demo fixtures in ATUIN_TEST_FILM_DIR"]
+    fn replay_demo_film(
+        #[case] profile: &str,
+        #[case] choice: Key,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the directory where the CLI tests wrote their fixtures"
+        )]
+        let dir = std::env::var_os("ATUIN_TEST_FILM_DIR").ok_or("missing fixture directory")?;
+        let path = std::path::Path::new(&dir).join(format!("{profile}.ndjson"));
+        let (intro, scenes, _) = crate::sidecar::read_fixture(&path)?;
+        let mut now = Instant::now();
+        let mut reel = Reel::new(intro, now);
+        let scenes = scenes.ok_or("no film scenes")?;
+        let last = scenes.scenes.len();
+        let copy = scenes.card.as_ref().ok_or("missing card")?.copy;
+        let grid = Grid {
+            cols: NonZeroU16::new(85).ok_or("cols")?,
+            rows: NonZeroU16::new(26).ok_or("rows")?,
+        };
+        reel.suspend(now);
+        assert!(matches!(reel.key(Key::Enter, now), ReelAction::Ignored));
+        now += Duration::from_secs(2);
+        reel.resume(now);
+        reel.add_scenes(scenes, now);
+        let mut went_back = false;
+        for _ in 0..240 {
+            now += Duration::from_millis(850);
+            reel.catch_up(now);
+            let view = reel.view(now, grid);
+            if view.card.is_some() {
+                break;
+            }
+            let key = if reel.scene() >= 2 && !went_back {
+                went_back = true;
+                Key::Backspace
+            } else {
+                match reel.showing.as_ref().map(Play::waits) {
+                    Some(Waits::Choice { .. }) => {
+                        reel.key(Key::Right, now);
+                        now += Duration::from_millis(500);
+                        reel.key(Key::Left, now);
+                        now += Duration::from_millis(500);
+                        choice
+                    }
+                    Some(Waits::Game) => {
+                        reel.key(Key::Char('x'), now);
+                        reel.key(Key::Backspace, now);
+                        Key::Escape
+                    }
+                    _ => Key::Enter,
+                }
+            };
+            if let ReelAction::Act(id) = reel.key(key, now) {
+                assert!(reel.frozen());
+                reel.report(
+                    Report {
+                        id,
+                        prose: Prose(vec![]),
+                    },
+                    now,
+                );
+                assert!(!reel.frozen());
+            }
+        }
+        assert!(went_back);
+        assert_eq!(reel.scene(), last, "{:?}", reel.result());
+        assert!(reel.view(now, grid).card.is_some());
+        let result = reel.result();
+        assert_eq!(result.answers.iter().map(|a| a.scene.as_str()).collect::<Vec<_>>(), [
+            "totals",
+            "mistakes",
+            "longest command",
+            "terminal age"
+        ]);
+        assert_eq!(result.scene.as_deref(), Some("final card"));
+        assert!(matches!(reel.key(Key::Char('c'),now),ReelAction::Act(id) if id==copy));
+        let other = ActionId(copy.0.wrapping_add(1));
+        reel.report(
+            Report {
+                id: other,
+                prose: Prose(vec![]),
+            },
+            now,
+        );
+        assert!(reel.frozen());
+        reel.advance(now + ACTION_REPORT_TIMEOUT);
+        assert!(!reel.frozen());
+        now += ACTION_REPORT_TIMEOUT + Duration::from_secs(1);
+        assert!(matches!(reel.key(Key::Char('c'),now),ReelAction::Act(id) if id==copy));
+        reel.report(
+            Report {
+                id: copy,
+                prose: Prose(vec![]),
+            },
+            now,
+        );
+        assert!(reel.notice.is_some());
+        assert!(matches!(reel.key(Key::Char('q'), now), ReelAction::Quit));
+        Ok(())
+    }
+}

@@ -522,3 +522,124 @@ fn frame_segments(
 fn command(keys: &str, payload: &str) -> Vec<u8> {
     format!("\x1b_G{keys};{payload}\x1b\\").into_bytes()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use rstest::rstest;
+
+    use super::*;
+    use crate::term::parse::KittyError;
+
+    const DIRECT: KittyMedium = KittyMedium::Direct { zlib: Zlib::Off };
+
+    fn config(placement: KittyPlacement) -> KittyConfig {
+        KittyConfig {
+            ids: ImageIds::random(42, placement),
+            medium: DIRECT,
+            transient: Transient::Supported,
+            acks: Acks::All,
+            names: Names::new(1, 42),
+            temp_base: PathBuf::new(),
+        }
+    }
+
+    #[rstest]
+    fn a_failed_placement_does_not_double_count_a_rejected_transmit() {
+        let mut cfg = config(KittyPlacement::Cells);
+        let id = cfg.ids.for_frame(FrameNo(0));
+        cfg.medium = KittyMedium::SharedMemory;
+        let mut encoder = KittyEncoder::new(cfg, vec![KittyMedium::TempFile, DIRECT]);
+        let mut answer = KittyAnswer {
+            id: 0,
+            placement: None,
+            reply: Ok(()),
+        };
+        let now = Duration::ZERO;
+        assert_eq!(encoder.on_reply(&answer, now), ReplyAction::Ignore);
+        answer.id = id;
+        assert_eq!(encoder.on_reply(&answer, now), ReplyAction::Ok);
+        answer.reply = Err(KittyError {
+            code: "ENOENT".into(),
+            message: "missing".into(),
+        });
+        for (from, to) in
+            [(KittyMedium::SharedMemory, KittyMedium::TempFile), (KittyMedium::TempFile, DIRECT)]
+        {
+            answer.placement = None;
+            assert_eq!(encoder.on_reply(&answer, now), ReplyAction::ChangeMedium { from, to });
+            answer.placement = Some(1);
+            assert_eq!(encoder.on_reply(&answer, now), ReplyAction::Ignore);
+        }
+        encoder.on_answered();
+        answer.placement = None;
+        for _ in 1..REFUSED_AFTER {
+            assert_eq!(encoder.on_reply(&answer, now), ReplyAction::StepDown);
+        }
+        assert!(matches!(encoder.on_reply(&answer,now),ReplyAction::Refused{count,last}
+            if count.get()==REFUSED_AFTER && last.image==id && last.code=="ENOENT"));
+    }
+
+    #[rstest]
+    #[case(KittyPlacement::Cells)]
+    #[case(KittyPlacement::Placeholders)]
+    fn second_frame_reuses_placeholders_or_replaces_the_previous_image(
+        #[case] placement: KittyPlacement,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = config(placement);
+        let ids = cfg.ids;
+        let encoder = KittyEncoder::new(cfg, vec![]);
+        let one = NonZeroU16::MIN;
+        let area = FrameBox {
+            row: one,
+            col: one,
+            cells: Grid {
+                rows: one,
+                cols: one,
+            },
+        };
+        let size = PixelSize::new(1, 1)?;
+        let px = Pixels::new(size, &[12, 24, 36, 255]).ok_or("one RGBA pixel")?;
+        let frame = encoder.encode(FrameNo(1), px, area)?;
+        let first = ids.for_frame(FrameNo(0));
+        let second = ids.for_frame(FrameNo(1));
+        assert!(ids.contains(first) && ids.contains(second));
+        assert_eq!(ids.previous(FrameNo(0)), None);
+        assert!(frame.name.is_none());
+        if placement == KittyPlacement::Placeholders {
+            assert_eq!(first, second);
+            assert!(encoder.layout_text(area).is_some());
+            assert_eq!(ids.previous(FrameNo(1)), None);
+            assert_eq!(frame.synced_from, frame.segments.len());
+            assert!(frame.segments[0].bytes.starts_with(b"\x1bPtmux;"));
+        } else {
+            assert_ne!(first, second);
+            assert!(encoder.layout_text(area).is_none());
+            assert_eq!(ids.previous(FrameNo(1)), Some(first));
+            assert_eq!(frame.synced_from + 2, frame.segments.len());
+            let delete = &frame.segments[frame.synced_from + 1];
+            assert!(String::from_utf8_lossy(&delete.bytes).contains(&first.to_string()));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case(true, 4)]
+    #[case(false, 1)]
+    fn only_name_collisions_are_retried(#[case] collision: bool, #[case] attempts: usize) {
+        let mut names = Vec::new();
+        let result = with_retries(
+            FrameNo(7),
+            |name| {
+                names.push(name.to_owned());
+                Err(collision)
+            },
+            |e| *e,
+        );
+        assert_eq!(result.err(), Some(collision));
+        names.dedup();
+        assert_eq!(names.len(), attempts);
+    }
+}
