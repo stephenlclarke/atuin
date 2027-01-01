@@ -627,6 +627,82 @@ impl State {
         }
     }
 
+    fn inspector_action(&mut self, action: &Action) -> Option<InputAction> {
+        match action {
+            Action::Exit => {
+                if self.inspecting_state.browser.view == InspectorView::Output {
+                    self.inspecting_state.browser.back_from_output();
+                } else {
+                    self.tab_index = 0;
+                }
+                Some(InputAction::Redraw)
+            }
+            Action::SelectPrevious | Action::SelectNext => {
+                if *action == Action::SelectNext {
+                    self.inspecting_state.move_to_next();
+                } else {
+                    self.inspecting_state.move_to_previous();
+                }
+                Some(InputAction::Redraw)
+            }
+            Action::ScrollPageUp
+            | Action::ScrollPageDown
+            | Action::ScrollHalfPageUp
+            | Action::ScrollHalfPageDown => {
+                let next = matches!(action, Action::ScrollPageDown | Action::ScrollHalfPageDown);
+                let half = matches!(action, Action::ScrollHalfPageUp | Action::ScrollHalfPageDown);
+                if self.inspecting_state.browser.view == InspectorView::Output {
+                    self.inspecting_state.browser.scroll_output_page(next, half);
+                } else if next {
+                    self.inspecting_state.move_to_next();
+                } else {
+                    self.inspecting_state.move_to_previous();
+                }
+                Some(InputAction::Redraw)
+            }
+            Action::ScrollToScreenTop
+            | Action::ScrollToScreenMiddle
+            | Action::ScrollToScreenBottom => {
+                // Screen-position jumps are search-only; don't move the hidden search list.
+                Some(InputAction::Continue)
+            }
+            Action::ScrollToTop | Action::ScrollToBottom => {
+                if self.inspecting_state.browser.view == InspectorView::Output {
+                    self.inspecting_state
+                        .browser
+                        .scroll_output_edge(matches!(action, Action::ScrollToBottom));
+                }
+                Some(InputAction::Redraw)
+            }
+            _ => None,
+        }
+    }
+
+    fn delete_to_word_boundary(&mut self) {
+        // ctrl-w: remove trailing whitespace, then delete to word boundary
+        while matches!(self.search.input.back(), Some(c) if c.is_whitespace()) {}
+        while self.search.input.left() {
+            if self.search.input.char().unwrap().is_whitespace() {
+                self.search.input.right();
+                break;
+            }
+            self.search.input.remove();
+        }
+    }
+
+    fn remove_result(&mut self, results: &mut Vec<History>, index: usize) -> Option<History> {
+        if index >= results.len() {
+            return None;
+        }
+        let entry = results.remove(index);
+        self.results_len = results.len();
+        if self.results_state.selected() >= self.results_len {
+            self.inspecting_state.reset();
+            self.results_state.select(self.results_len.saturating_sub(1));
+        }
+        Some(entry)
+    }
+
     /// Execute a resolved action, performing all side effects and returning the
     /// appropriate `InputAction` for the event loop.
     ///
@@ -643,57 +719,10 @@ impl State {
         action: &Action,
         settings: &Arc<Settings>,
     ) -> InputAction {
-        if self.tab_index == 1 {
-            match action {
-                Action::Exit => {
-                    if self.inspecting_state.browser.view == InspectorView::Output {
-                        self.inspecting_state.browser.back_from_output();
-                    } else {
-                        self.tab_index = 0;
-                    }
-                    return InputAction::Redraw;
-                }
-                Action::SelectPrevious | Action::SelectNext => {
-                    if *action == Action::SelectNext {
-                        self.inspecting_state.move_to_next();
-                    } else {
-                        self.inspecting_state.move_to_previous();
-                    }
-                    return InputAction::Redraw;
-                }
-                Action::ScrollPageUp
-                | Action::ScrollPageDown
-                | Action::ScrollHalfPageUp
-                | Action::ScrollHalfPageDown => {
-                    let next =
-                        matches!(action, Action::ScrollPageDown | Action::ScrollHalfPageDown);
-                    let half =
-                        matches!(action, Action::ScrollHalfPageUp | Action::ScrollHalfPageDown);
-                    if self.inspecting_state.browser.view == InspectorView::Output {
-                        self.inspecting_state.browser.scroll_output_page(next, half);
-                    } else if next {
-                        self.inspecting_state.move_to_next();
-                    } else {
-                        self.inspecting_state.move_to_previous();
-                    }
-                    return InputAction::Redraw;
-                }
-                Action::ScrollToScreenTop
-                | Action::ScrollToScreenMiddle
-                | Action::ScrollToScreenBottom => {
-                    // Screen-position jumps are search-only; don't move the hidden search list.
-                    return InputAction::Continue;
-                }
-                Action::ScrollToTop | Action::ScrollToBottom => {
-                    if self.inspecting_state.browser.view == InspectorView::Output {
-                        self.inspecting_state
-                            .browser
-                            .scroll_output_edge(matches!(action, Action::ScrollToBottom));
-                    }
-                    return InputAction::Redraw;
-                }
-                _ => {}
-            }
+        if self.tab_index == 1
+            && let Some(result) = self.inspector_action(action)
+        {
+            return result;
         }
 
         match action {
@@ -745,15 +774,7 @@ impl State {
                 InputAction::Continue
             }
             Action::DeleteToWordBoundary => {
-                // ctrl-w: remove trailing whitespace, then delete to word boundary
-                while matches!(self.search.input.back(), Some(c) if c.is_whitespace()) {}
-                while self.search.input.left() {
-                    if self.search.input.char().unwrap().is_whitespace() {
-                        self.search.input.right();
-                        break;
-                    }
-                    self.search.input.remove();
-                }
+                self.delete_to_word_boundary();
                 InputAction::Continue
             }
             Action::ClearLine => {
@@ -770,62 +791,27 @@ impl State {
             }
 
             // -- List navigation (invert-aware) --
-            Action::SelectNext => {
-                if settings.invert {
-                    self.scroll_up(1);
-                } else {
-                    self.scroll_down(1);
-                }
-                InputAction::Continue
-            }
-            Action::SelectPrevious => {
-                if settings.invert {
-                    self.scroll_down(1);
-                } else {
-                    self.scroll_up(1);
-                }
-                InputAction::Continue
-            }
-            // -- Page/half-page scroll (invert-aware) --
-            Action::ScrollHalfPageUp => {
-                let scroll_len =
-                    self.results_state.max_entries().saturating_sub(settings.scroll_context_lines)
-                        / 2;
-                if settings.invert {
-                    self.scroll_down(scroll_len);
-                } else {
-                    self.scroll_up(scroll_len);
-                }
-                InputAction::Continue
-            }
-            Action::ScrollHalfPageDown => {
-                let scroll_len =
-                    self.results_state.max_entries().saturating_sub(settings.scroll_context_lines)
-                        / 2;
-                if settings.invert {
-                    self.scroll_up(scroll_len);
-                } else {
-                    self.scroll_down(scroll_len);
-                }
-                InputAction::Continue
-            }
-            Action::ScrollPageUp => {
-                let scroll_len =
+            Action::SelectNext
+            | Action::SelectPrevious
+            | Action::ScrollHalfPageUp
+            | Action::ScrollHalfPageDown
+            | Action::ScrollPageUp
+            | Action::ScrollPageDown => {
+                let page =
                     self.results_state.max_entries().saturating_sub(settings.scroll_context_lines);
-                if settings.invert {
-                    self.scroll_down(scroll_len);
+                let distance = match action {
+                    Action::SelectNext | Action::SelectPrevious => 1,
+                    Action::ScrollHalfPageUp | Action::ScrollHalfPageDown => page / 2,
+                    _ => page,
+                };
+                let down = matches!(
+                    action,
+                    Action::SelectNext | Action::ScrollPageDown | Action::ScrollHalfPageDown
+                );
+                if down == settings.invert {
+                    self.scroll_up(distance);
                 } else {
-                    self.scroll_up(scroll_len);
-                }
-                InputAction::Continue
-            }
-            Action::ScrollPageDown => {
-                let scroll_len =
-                    self.results_state.max_entries().saturating_sub(settings.scroll_context_lines);
-                if settings.invert {
-                    self.scroll_up(scroll_len);
-                } else {
-                    self.scroll_down(scroll_len);
+                    self.scroll_down(distance);
                 }
                 InputAction::Continue
             }
@@ -1105,9 +1091,57 @@ impl State {
         }
     }
 
+    fn draw_inspector(
+        &mut self,
+        f: &mut Frame,
+        results_list_chunk: Rect,
+        input_chunk: Rect,
+        empty: bool,
+        stats: Option<&InspectorStats>,
+        theme: &Theme,
+    ) {
+        let bindings = &self.inspecting_state.bindings;
+        if empty {
+            let message = Paragraph::new("Nothing to inspect")
+                .block(
+                    Block::new()
+                        .title(Line::from(" Info ".to_string()))
+                        .title_alignment(Alignment::Center)
+                        .borders(Borders::ALL)
+                        .padding(Padding::vertical(2)),
+                )
+                .alignment(Alignment::Center);
+            f.render_widget(message, results_list_chunk);
+        } else {
+            let browser = &mut self.inspecting_state.browser;
+            let chunk = super::inspector::browser::draw_views(
+                f,
+                results_list_chunk,
+                browser.view,
+                theme,
+                bindings,
+            );
+            let chunk = browser.draw_command(f, chunk, theme);
+            if browser.view == InspectorView::Stats {
+                if let Some(stats) = stats {
+                    super::inspector::draw(f, chunk, stats, theme);
+                }
+            } else {
+                browser.draw(f, chunk, theme, bindings);
+            }
+        }
+
+        let guide = super::inspector::browser::input_guide(
+            self.inspecting_state.browser.view,
+            input_chunk.width,
+            theme,
+            bindings,
+        );
+        f.render_widget(Paragraph::new(guide), input_chunk);
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)]
-    #[allow(clippy::bool_to_int_with_if)]
     fn draw_inner(
         &mut self,
         f: &mut Frame,
@@ -1151,90 +1185,25 @@ impl State {
         // This is an OR, as it seems more likely for someone to wish to override
         // tabs unexpectedly being missed, than unexpectedly present.
         let show_tabs = settings.show_tabs && !matches!(compactness, Compactness::Ultracompact);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .margin(0)
-            .horizontal_margin(1)
-            .constraints::<&[Constraint]>(
-                if invert {
-                    [
-                        Constraint::Length(1 + border_size), // input
-                        Constraint::Min(1),                  // results list
-                        Constraint::Length(preview_height),  // preview
-                        Constraint::Length(if show_tabs {
-                            1
-                        } else {
-                            0
-                        }), // tabs
-                        Constraint::Length(if show_help {
-                            1
-                        } else {
-                            0
-                        }), // header (sic)
-                        Constraint::Length(warning_height),  // skim warning
-                    ]
-                } else {
-                    match compactness {
-                        Compactness::Ultracompact => [
-                            Constraint::Length(if show_help {
-                                1
-                            } else {
-                                0
-                            }), // header
-                            Constraint::Length(0),              // tabs
-                            Constraint::Min(1),                 // results list
-                            Constraint::Length(0),              // no input
-                            Constraint::Length(0),              // no preview
-                            Constraint::Length(warning_height), // skim warning
-                        ],
-                        _ => [
-                            Constraint::Length(if show_help {
-                                1
-                            } else {
-                                0
-                            }), // header
-                            Constraint::Length(if show_tabs {
-                                1
-                            } else {
-                                0
-                            }), // tabs
-                            Constraint::Min(1),                  // results list
-                            Constraint::Length(1 + border_size), // input
-                            Constraint::Length(preview_height),  // preview
-                            Constraint::Length(warning_height),  // skim warning
-                        ],
-                    }
-                }
-                .as_ref(),
-            )
-            .split(area);
-
-        let input_chunk = if invert {
-            chunks[0]
+        let input = Constraint::Length(1 + border_size);
+        let results_height = Constraint::Min(1);
+        let preview = Constraint::Length(preview_height);
+        let tabs = Constraint::Length(u16::from(show_tabs));
+        let header = Constraint::Length(u16::from(show_help));
+        let warning = Constraint::Length(warning_height);
+        let constraints = if invert {
+            [input, results_height, preview, tabs, header, warning]
+        } else if compactness == Compactness::Ultracompact {
+            [header, tabs, results_height, Constraint::Length(0), Constraint::Length(0), warning]
         } else {
-            chunks[3]
+            [header, tabs, results_height, input, preview, warning]
         };
-        let results_list_chunk = if invert {
-            chunks[1]
+        let chunks = Layout::vertical(constraints).horizontal_margin(1).split(area);
+        let (input_chunk, results_list_chunk, preview_chunk, tabs_chunk, header_chunk) = if invert {
+            (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4])
         } else {
-            chunks[2]
+            (chunks[3], chunks[2], chunks[4], chunks[1], chunks[0])
         };
-        let preview_chunk = if invert {
-            chunks[2]
-        } else {
-            chunks[4]
-        };
-        let tabs_chunk = if invert {
-            chunks[3]
-        } else {
-            chunks[1]
-        };
-        let header_chunk = if invert {
-            chunks[4]
-        } else {
-            chunks[0]
-        };
-        // Always last, so it is the bottom row whichever way the layout is stacked.
         let warning_chunk = chunks[5];
 
         // TODO: this should be split so that we have one interactive search container that is
@@ -1319,43 +1288,14 @@ impl State {
             }
 
             1 => {
-                if results.is_empty() && inspecting.is_none() {
-                    let message = Paragraph::new("Nothing to inspect")
-                        .block(
-                            Block::new()
-                                .title(Line::from(" Info ".to_string()))
-                                .title_alignment(Alignment::Center)
-                                .borders(Borders::ALL)
-                                .padding(Padding::vertical(2)),
-                        )
-                        .alignment(Alignment::Center);
-                    f.render_widget(message, results_list_chunk);
-                } else {
-                    let browser = &mut self.inspecting_state.browser;
-                    let chunk = super::inspector::browser::draw_views(
-                        f,
-                        results_list_chunk,
-                        browser.view,
-                        theme,
-                        bindings,
-                    );
-                    let chunk = browser.draw_command(f, chunk, theme);
-                    if browser.view == InspectorView::Stats {
-                        if let Some(stats) = stats {
-                            super::inspector::draw(f, chunk, stats, theme);
-                        }
-                    } else {
-                        browser.draw(f, chunk, theme, bindings);
-                    }
-                }
-
-                let guide = super::inspector::browser::input_guide(
-                    self.inspecting_state.browser.view,
-                    input_chunk.width,
+                self.draw_inspector(
+                    f,
+                    results_list_chunk,
+                    input_chunk,
+                    results.is_empty() && inspecting.is_none(),
+                    stats,
                     theme,
-                    bindings,
                 );
-                f.render_widget(Paragraph::new(guide), input_chunk);
 
                 return;
             }
@@ -1926,17 +1866,7 @@ fn compute_popup_placement(
     (Rect::new(0, popup_y, popup_w, popup_h), scroll)
 }
 
-// for now, it works. But it'd be great if it were more easily readable, and
-// modular. I'd like to add some more stats and stuff at some point
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-pub async fn history(
-    query: &[String],
-    settings: &Arc<Settings>,
-    mut db: Sqlite,
-    history_store: &HistoryStore,
-    theme: &Theme,
-    held: &Held,
-) -> Result<String> {
+fn effective_inline_height(settings: &Settings) -> u16 {
     let inline_height = if settings.shell_up_key_binding {
         settings.inline_height_shell_up_key_binding.unwrap_or(settings.inline_height)
     } else {
@@ -1949,7 +1879,7 @@ pub async fn history(
     // like VAR=$(atuin search -i)). In that case, we need to use /dev/tty for the TUI and force
     // fullscreen mode (inline mode won't work as it requires cursor position queries
     // that don't work when stdout is captured).
-    let inline_height = if !stdout().is_terminal() {
+    if !stdout().is_terminal() {
         0
     } else if let Ok(size) = terminal::size()
         && inline_height >= size.1
@@ -1957,52 +1887,190 @@ pub async fn history(
         0
     } else {
         inline_height
-    };
+    }
+}
 
-    // Popup mode: if running under atuin pty-proxy and inline mode is requested,
-    // fetch the screen state and render as a centered overlay.
-    #[cfg(unix)]
-    let (saved_screen, popup_rect, popup_scroll_offset) = {
-        #[cfg(feature = "pty-proxy")]
-        let socket_path = atuin_pty_proxy::parent_socket_path();
-        #[cfg(not(feature = "pty-proxy"))]
-        let socket_path = None::<std::path::PathBuf>;
+#[cfg(unix)]
+fn prepare_popup(inline_height: u16) -> (Option<SavedScreen>, Rect, u16) {
+    #[cfg(feature = "pty-proxy")]
+    let socket_path = atuin_pty_proxy::parent_socket_path();
+    #[cfg(not(feature = "pty-proxy"))]
+    let socket_path = None::<std::path::PathBuf>;
 
-        if let Some(ref path) = socket_path
-            && inline_height > 0
-        {
-            let saved = fetch_screen_state(path);
-            if let Some(ref s) = saved {
-                let (term_cols, term_rows) = terminal::size().unwrap_or((s.cols, s.rows));
-                let (popup_rect, scroll) =
-                    compute_popup_placement(s.cursor_row, term_rows, term_cols, inline_height);
+    if let Some(ref path) = socket_path
+        && inline_height > 0
+    {
+        let saved = fetch_screen_state(path);
+        if let Some(ref s) = saved {
+            let (term_cols, term_rows) = terminal::size().unwrap_or((s.cols, s.rows));
+            let (popup_rect, scroll) =
+                compute_popup_placement(s.cursor_row, term_rows, term_cols, inline_height);
 
-                // Scroll terminal content up to make room if needed
-                if scroll > 0 {
-                    use ratatui::crossterm::cursor::MoveTo;
-                    let mut stdout = stdout();
-                    let _ = execute!(stdout, MoveTo(0, term_rows - 1));
-                    for _ in 0..scroll {
-                        let _ = writeln!(stdout);
-                    }
-                    let _ = stdout.flush();
+            // Scroll terminal content up to make room if needed
+            if scroll > 0 {
+                use ratatui::crossterm::cursor::MoveTo;
+                let mut stdout = stdout();
+                let _ = execute!(stdout, MoveTo(0, term_rows - 1));
+                for _ in 0..scroll {
+                    let _ = writeln!(stdout);
                 }
-
-                (saved, popup_rect, scroll)
-            } else {
-                (None, Rect::default(), 0u16)
+                let _ = stdout.flush();
             }
+
+            (saved, popup_rect, scroll)
         } else {
             (None, Rect::default(), 0u16)
         }
-    };
+    } else {
+        (None, Rect::default(), 0u16)
+    }
+}
 
-    #[cfg(not(unix))]
-    let (saved_screen, popup_rect, _popup_scroll_offset): (Option<()>, Rect, u16) =
-        (None, Rect::default(), 0);
+fn clear_popup(popup_rect: Rect) {
+    use ratatui::crossterm::cursor::MoveTo;
+    let mut raw_stdout = std::io::stdout();
+    // Queue all commands without flushing so the terminal receives them
+    // as a single write — no intermediate cursor positions are visible.
+    let _ = queue!(
+        raw_stdout,
+        ratatui::crossterm::style::SetAttribute(ratatui::crossterm::style::Attribute::Reset)
+    );
+    for row in popup_rect.y..popup_rect.y.saturating_add(popup_rect.height) {
+        let _ = queue!(raw_stdout, MoveTo(popup_rect.x, row));
+        let _ = write!(raw_stdout, "{:width$}", "", width = usize::conv(popup_rect.width));
+    }
+    let _ = raw_stdout.flush();
+}
 
-    let popup_mode = saved_screen.is_some();
+async fn finish_search(
+    result: InputAction,
+    app: State,
+    mut results: Vec<History>,
+    inspecting: Option<History>,
+    accept: bool,
+    chain: Option<&str>,
+) -> Result<String> {
+    let shell = Shell::from_env();
+    let accept = accept
+        && matches!(
+            shell,
+            Shell::Zsh | Shell::Fish | Shell::Bash | Shell::Xonsh | Shell::Nu | Shell::Powershell
+        );
 
+    match result {
+        InputAction::AcceptInspecting => Ok(inspecting
+            .map(|entry| selection_output(entry, app.cd, accept, None, &shell))
+            .unwrap_or_default()),
+        InputAction::Accept(index) if index < results.len() => {
+            Ok(selection_output(results.swap_remove(index), app.cd, accept, chain, &shell))
+        }
+        InputAction::ReturnOriginal => Ok(String::new()),
+        InputAction::Copy(index) => {
+            let cmd = if app.tab_index == 1 {
+                inspecting.map(|entry| entry.command)
+            } else if index < results.len() {
+                Some(results.swap_remove(index).command)
+            } else {
+                // No results, e.g. the query matches nothing.
+                None
+            };
+            if let Some(cmd) = cmd
+                && let Err(e) = Clipboard::from_env().copy(&cmd).await
+            {
+                tracing::warn!(?e, "failed to copy to clipboard");
+            }
+            Ok(String::new())
+        }
+        InputAction::ReturnQuery | InputAction::Accept(_) => {
+            // Either:
+            // * index == RETURN_QUERY, in which case we should return the input
+            // * out of bounds -> usually implies no selected entry so we return the input
+            Ok(app.search.input.into_inner())
+        }
+        InputAction::Continue
+        | InputAction::Redraw
+        | InputAction::Delete(_)
+        | InputAction::DeleteInspecting
+        | InputAction::DeleteAllMatching(_)
+        | InputAction::SwitchContext(_) => {
+            unreachable!("should have been handled!")
+        }
+    }
+}
+
+#[derive(Default)]
+struct InspectorSnapshot {
+    entry: Option<History>,
+    // Aggregates depend on the command, not the selected occurrence.
+    aggregates: Option<(String, InspectorStats)>,
+}
+
+impl InspectorSnapshot {
+    fn stats(&self) -> Option<&InspectorStats> {
+        self.aggregates.as_ref().map(|(_, stats)| stats)
+    }
+
+    async fn refresh(
+        &mut self,
+        app: &mut State,
+        db: &Sqlite,
+        settings: &Arc<Settings>,
+        results: &[History],
+    ) -> Result<()> {
+        match app.inspecting_state.current {
+            Some(id) if self.entry.as_ref().is_none_or(|entry| id != entry.id) => {
+                self.entry = db.load(id).await?;
+            }
+            None => self.entry = None,
+            Some(_) => {}
+        }
+        if app.tab_index == 1 && self.entry.is_none() {
+            self.entry = results.get(app.results_state.selected()).cloned();
+        }
+        let Some(selected) = self.entry.as_ref().filter(|_| app.tab_index != 0) else {
+            self.aggregates = None;
+            return Ok(());
+        };
+        let inspector = &mut app.inspecting_state;
+        inspector.current = Some(selected.id);
+        if inspector.browser.view == InspectorView::Stats {
+            inspector.previous = None;
+            inspector.next = None;
+            if self.aggregates.as_ref().is_none_or(|(cmd, _)| *cmd != selected.command) {
+                self.aggregates =
+                    Some((selected.command.clone(), db.stats(selected).await?.into()));
+            }
+        } else {
+            (inspector.previous, inspector.next) =
+                inspector.browser.refresh(db, selected, settings).await?;
+            self.aggregates = None;
+        }
+        Ok(())
+    }
+}
+
+fn prepare_inspector(
+    app: &mut State,
+    results: &[History],
+    inspecting: Option<&History>,
+    settings: &Settings,
+    theme: &Theme,
+) {
+    if app.tab_index == 1 {
+        let context = app.eval_context();
+        app.inspecting_state.bindings.update(&app.keymaps.inspector, &context);
+        if let Some(selected) = inspecting.or_else(|| results.get(app.results_state.selected())) {
+            app.inspecting_state.browser.prepare(selected, settings, theme);
+        }
+    }
+}
+
+fn search_terminal(
+    settings: &Settings,
+    inline_height: u16,
+    popup_mode: bool,
+    popup_rect: Rect,
+) -> Result<Terminal<CrosstermBackend<Stdout>>> {
     let stdout = Stdout::new(inline_height > 0, settings.no_mouse)?;
 
     // In popup mode, clear the popup region on the physical terminal before
@@ -2011,23 +2079,11 @@ pub async fn history(
     // style) won't be written — leaving underlying terminal text visible.
     // By pre-clearing with spaces, those cells are already correct on screen.
     if popup_mode {
-        use ratatui::crossterm::cursor::MoveTo;
-        let mut raw_stdout = std::io::stdout();
-        // Queue all commands without flushing so the terminal receives them
-        // as a single write — no intermediate cursor positions are visible.
-        let _ = queue!(
-            raw_stdout,
-            ratatui::crossterm::style::SetAttribute(ratatui::crossterm::style::Attribute::Reset)
-        );
-        for row in popup_rect.y..popup_rect.y.saturating_add(popup_rect.height) {
-            let _ = queue!(raw_stdout, MoveTo(popup_rect.x, row));
-            let _ = write!(raw_stdout, "{:width$}", "", width = usize::conv(popup_rect.width));
-        }
-        let _ = raw_stdout.flush();
+        clear_popup(popup_rect);
     }
 
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::with_options(backend, TerminalOptions {
+    Terminal::with_options(backend, TerminalOptions {
         viewport: if popup_mode {
             Viewport::Fixed(popup_rect)
         } else if inline_height > 0 {
@@ -2035,25 +2091,46 @@ pub async fn history(
         } else {
             Viewport::Fullscreen
         },
-    })?;
+    })
+    .map_err(Into::into)
+}
 
+/// Search from empty input when the shell will prepend a command chain.
+fn initial_query(query: &str, chaining: bool) -> (String, Option<&str>) {
+    let trimmed = query.trim_end();
+    if chaining && (trimmed.ends_with("&&") || trimmed.ends_with('|')) {
+        (String::new(), Some(query))
+    } else {
+        (query.to_owned(), None)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn history(
+    query: &[String],
+    settings: &Arc<Settings>,
+    mut db: Sqlite,
+    history_store: &HistoryStore,
+    theme: &Theme,
+    held: &Held,
+) -> Result<String> {
+    let inline_height = effective_inline_height(settings);
+
+    // Popup mode: if running under atuin pty-proxy and inline mode is requested,
+    // fetch the screen state and render as a centered overlay.
+    #[cfg(unix)]
+    let (saved_screen, popup_rect, popup_scroll_offset) = prepare_popup(inline_height);
+
+    #[cfg(not(unix))]
+    let (saved_screen, popup_rect, _popup_scroll_offset): (Option<()>, Rect, u16) =
+        (None, Rect::default(), 0);
+
+    let popup_mode = saved_screen.is_some();
+
+    let mut terminal = search_terminal(settings, inline_height, popup_mode, popup_rect)?;
     let original_query = query.join(" ");
 
-    // Check if this is a command chaining scenario
-    let is_command_chaining = if settings.command_chaining {
-        let trimmed = original_query.trim_end();
-        trimmed.ends_with("&&") || trimmed.ends_with('|')
-    } else {
-        false
-    };
-
-    // For command chaining, start with empty input to allow searching for new commands
-    let search_input = if is_command_chaining {
-        String::new()
-    } else {
-        original_query.clone()
-    };
-
+    let (search_input, chain) = initial_query(&original_query, settings.command_chaining);
     let mut input = Cursor::from(search_input);
     // Put the cursor at the end of the query by default
     input.end();
@@ -2143,28 +2220,24 @@ pub async fn history(
         app.query_results(&mut db, settings).await?
     };
 
-    let mut stats: Option<InspectorStats> = None;
-    // Aggregates depend on the command, not the selected occurrence.
-    let mut stats_for: Option<String> = None;
-    let mut inspecting: Option<History> = None;
+    let mut snapshot = InspectorSnapshot::default();
     let accept;
     let mut had_input = false;
     let mut seen_write = None;
     let mut input = TerminalInput::default();
     let result = 'render: loop {
-        if app.tab_index == 1 {
-            let context = app.eval_context();
-            app.inspecting_state.bindings.update(&app.keymaps.inspector, &context);
-            if let Some(selected) =
-                inspecting.as_ref().or_else(|| results.get(app.results_state.selected()))
-            {
-                app.inspecting_state.browser.prepare(selected, settings, theme);
-            }
-        }
-
+        prepare_inspector(&mut app, &results, snapshot.entry.as_ref(), settings, theme);
         app.messages.extend(held.take());
         terminal.draw(|f| {
-            app.draw(f, &results, stats.as_ref(), inspecting.as_ref(), settings, theme, popup_mode);
+            app.draw(
+                f,
+                &results,
+                snapshot.stats(),
+                snapshot.entry.as_ref(),
+                settings,
+                theme,
+                popup_mode,
+            );
         })?;
 
         if let Some(whats_new) = &mut app.whats_new
@@ -2208,17 +2281,9 @@ pub async fn history(
                                 }
                             },
                             InputAction::Delete(index) => {
-                                if results.is_empty() {
+                                let Some(entry) = app.remove_result(&mut results, index) else {
                                     break;
-                                }
-                                app.results_len -= 1;
-                                let selected = app.results_state.selected();
-                                if selected == app.results_len {
-                                    app.inspecting_state.reset();
-                                    app.results_state.select(selected - 1);
-                                }
-
-                                let entry = results.remove(index);
+                                };
 
                                 crate::command::client::history::delete_history_entries(
                                     settings,
@@ -2228,19 +2293,20 @@ pub async fn history(
                                 )
                                 .await?;
 
-                                app.tab_index  = 0;
+                                app.tab_index = 0;
                             },
                             InputAction::DeleteAllMatching(index) => {
                                 if results.is_empty() {
                                     break;
                                 }
 
-                                let command = if app.tab_index == 1 {
-                                    let Some(entry) = inspecting.as_ref() else { break; };
-                                    entry.command.clone()
+                                let entry = if app.tab_index == 1 {
+                                    snapshot.entry.as_ref()
                                 } else {
-                                    results[index].command.clone()
+                                    results.get(index)
                                 };
+                                let Some(entry) = entry else { break; };
+                                let command = entry.command.clone();
 
                                 // Remove matching entries from the visible results
                                 results.retain(|e| e.command != command);
@@ -2269,7 +2335,7 @@ pub async fn history(
                             },
                             InputAction::SwitchContext(index) => {
                                 let entry = index.and_then(|index| {
-                                    if app.tab_index == 1 { inspecting.as_ref() } else { results.get(index) }
+                                    if app.tab_index == 1 { snapshot.entry.as_ref() } else { results.get(index) }
                                 });
                                 if let Some(entry) = entry {
                                     app.search.custom_context = Some(entry.id);
@@ -2349,46 +2415,7 @@ pub async fn history(
             app.results_state.select(pos);
         }
 
-        let inspecting_id = app.inspecting_state.current;
-        // If inspecting ID is not the current inspecting History, update it.
-        match inspecting_id {
-            Some(inspecting_id) => {
-                if inspecting.as_ref().is_none_or(|entry| inspecting_id != entry.id) {
-                    inspecting = db.load(inspecting_id).await?;
-                }
-            }
-            _ => {
-                inspecting = None;
-            }
-        }
-
-        if app.tab_index == 1 && inspecting.is_none() {
-            inspecting = results.get(app.results_state.selected()).cloned();
-        }
-        stats = if app.tab_index == 0 {
-            stats_for = None;
-            None
-        } else if let Some(selected) = inspecting.as_ref() {
-            app.inspecting_state.current = Some(selected.id);
-            if app.inspecting_state.browser.view == InspectorView::Stats {
-                app.inspecting_state.previous = None;
-                app.inspecting_state.next = None;
-                if stats_for.as_deref() == Some(selected.command.as_str()) {
-                    stats
-                } else {
-                    stats_for = Some(selected.command.clone());
-                    Some(db.stats(selected).await?.into())
-                }
-            } else {
-                (app.inspecting_state.previous, app.inspecting_state.next) =
-                    app.inspecting_state.browser.refresh(&db, selected, settings).await?;
-                stats_for = None;
-                None
-            }
-        } else {
-            stats_for = None;
-            None
-        };
+        snapshot.refresh(&mut app, &db, settings, &results).await?;
     };
 
     // The runtime stops when search returns, so finish saving the notes as seen first.
@@ -2413,54 +2440,7 @@ pub async fn history(
         terminal.set_cursor_position(origin)?;
     }
 
-    let shell = Shell::from_env();
-    let accept = accept
-        && matches!(
-            shell,
-            Shell::Zsh | Shell::Fish | Shell::Bash | Shell::Xonsh | Shell::Nu | Shell::Powershell
-        );
-
-    let chain = is_command_chaining.then_some(original_query.as_str());
-
-    match result {
-        InputAction::AcceptInspecting => Ok(inspecting
-            .map(|entry| selection_output(entry, app.cd, accept, None, &shell))
-            .unwrap_or_default()),
-        InputAction::Accept(index) if index < results.len() => {
-            Ok(selection_output(results.swap_remove(index), app.cd, accept, chain, &shell))
-        }
-        InputAction::ReturnOriginal => Ok(String::new()),
-        InputAction::Copy(index) => {
-            let cmd = if app.tab_index == 1 {
-                inspecting.map(|entry| entry.command)
-            } else if index < results.len() {
-                Some(results.swap_remove(index).command)
-            } else {
-                // No results, e.g. the query matches nothing.
-                None
-            };
-            if let Some(cmd) = cmd
-                && let Err(e) = Clipboard::from_env().copy(&cmd).await
-            {
-                tracing::warn!(?e, "failed to copy to clipboard");
-            }
-            Ok(String::new())
-        }
-        InputAction::ReturnQuery | InputAction::Accept(_) => {
-            // Either:
-            // * index == RETURN_QUERY, in which case we should return the input
-            // * out of bounds -> usually implies no selected entry so we return the input
-            Ok(app.search.input.into_inner())
-        }
-        InputAction::Continue
-        | InputAction::Redraw
-        | InputAction::Delete(_)
-        | InputAction::DeleteInspecting
-        | InputAction::DeleteAllMatching(_)
-        | InputAction::SwitchContext(_) => {
-            unreachable!("should have been handled!")
-        }
-    }
+    finish_search(result, app, results, snapshot.entry, accept, chain).await
 }
 
 /// The line returned to the shell for the selected `entry`; empty returns the original command line.
@@ -2761,6 +2741,78 @@ mod tests {
         ]);
         let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(state.needs_more_results(&settings, &tab), wait);
+    }
+
+    #[rstest]
+    #[case("cd here &&  ", true, true)]
+    #[case("ls |", true, true)]
+    #[case("ls | cat", true, false)]
+    #[case("ls |", false, false)]
+    fn initial_query_preserves_the_shell_prefix(
+        #[case] text: &str,
+        #[case] enabled: bool,
+        #[case] chained: bool,
+    ) {
+        let (input, chain) = super::initial_query(text, enabled);
+        assert_eq!(chain, chained.then_some(text));
+        assert_eq!(
+            input,
+            if chained {
+                ""
+            } else {
+                text
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::original(InputAction::ReturnOriginal, None, "")]
+    #[case::accept(InputAction::Accept(0), None, "cargo check")]
+    #[case::chain(InputAction::Accept(0), Some("cd project && "), "cd project && cargo check")]
+    #[case::inspect(InputAction::AcceptInspecting, Some("cd project && "), "git status")]
+    #[case::query(InputAction::ReturnQuery, None, "draft")]
+    #[case::stale_shortcut(InputAction::Accept(1), None, "draft")]
+    #[case::stale_copy(InputAction::Copy(1), None, "")]
+    #[tokio::test]
+    async fn search_result_for_the_shell(
+        #[with(KeymapMode::Emacs, 1, 0, FilterMode::Global, "draft")] state: State,
+        #[case] result: InputAction,
+        #[case] chain: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let history = |cmd: &str| -> History {
+            History::import()
+                .timestamp(Timestamp::UNIX_EPOCH)
+                .command(cmd.to_owned())
+                .build()
+                .into()
+        };
+        let actual = super::finish_search(
+            result,
+            state,
+            vec![history("cargo check")],
+            Some(history("git status")),
+            false,
+            chain,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    fn deleting_the_only_result_keeps_selection_at_zero(
+        #[with(KeymapMode::Emacs, 1)] mut state: State,
+    ) {
+        let mut results: Vec<History> = vec![
+            History::import().timestamp(Timestamp::UNIX_EPOCH).command("echo test").build().into(),
+        ];
+        assert!(state.remove_result(&mut results, 1).is_none());
+        assert_eq!(state.remove_result(&mut results, 0).unwrap().command, "echo test");
+        assert!(results.is_empty());
+        assert_eq!(state.results_len, 0);
+        assert_eq!(state.results_state.selected(), 0);
+        assert!(state.remove_result(&mut results, 0).is_none());
     }
 
     #[rstest]
@@ -3722,6 +3774,62 @@ mod tests {
         }
         entries.sort_by_key(|entry| (entry.timestamp, entry.id.to_string()));
         (db, entries)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn inspector_refresh_reuses_command_stats_and_tracks_occurrences(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[future] inspector_corpus: (atuin_client::database::Sqlite, Vec<History>),
+    ) {
+        let (db, entries) = inspector_corpus.await;
+        state.tab_index = 1;
+        state.inspecting_state.browser.select_view(InspectorView::Stats);
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("(none)");
+        let mut terminal = Terminal::new(TestBackend::new(100, 35)).unwrap();
+        let mut snapshot = super::InspectorSnapshot::default();
+        for entry in &entries {
+            state.inspecting_state.current = Some(entry.id);
+            snapshot.refresh(&mut state, &db, &settings, &entries).await.unwrap();
+            assert_eq!(snapshot.entry.as_ref().unwrap().id, entry.id);
+            assert_eq!(snapshot.aggregates.as_ref().unwrap().0, "echo FIRST");
+            super::prepare_inspector(
+                &mut state,
+                &entries,
+                snapshot.entry.as_ref(),
+                &settings,
+                theme,
+            );
+            terminal
+                .draw(|f| {
+                    state.draw(
+                        f,
+                        &entries,
+                        snapshot.stats(),
+                        snapshot.entry.as_ref(),
+                        &settings,
+                        theme,
+                        false,
+                    );
+                })
+                .unwrap();
+        }
+        state.inspecting_state.browser.select_view(InspectorView::Session);
+        state.inspecting_state.current = None;
+        snapshot.refresh(&mut state, &db, &settings, &entries).await.unwrap();
+        assert!(snapshot.stats().is_none());
+        assert_eq!(snapshot.entry.as_ref().unwrap().id, entries[0].id);
+        terminal
+            .draw(|f| {
+                state.draw(f, &entries, None, snapshot.entry.as_ref(), &settings, theme, false);
+            })
+            .unwrap();
+        state.tab_index = 0;
+        state.inspecting_state.reset();
+        snapshot.refresh(&mut state, &db, &settings, &[]).await.unwrap();
+        assert!(snapshot.entry.is_none() && snapshot.stats().is_none());
     }
 
     async fn refresh_inspector(
