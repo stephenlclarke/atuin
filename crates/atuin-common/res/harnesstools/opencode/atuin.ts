@@ -180,7 +180,7 @@ async function swallowFailures(work: () => void | Promise<void>): Promise<void> 
 
 // opencode treats every export of a plugin file as a plugin function and fails
 // to load the file if one is not, so keep this the only export.
-export const AtuinPlugin: Plugin = async ({ directory }) => {
+export const AtuinPlugin: Plugin = ({ directory }) => {
 	// Commands opencode has proposed but is not yet cleared to run, keyed by
 	// tool call ID.
 	const proposed = new Map<string, Proposal>();
@@ -236,7 +236,7 @@ export const AtuinPlugin: Plugin = async ({ directory }) => {
 		);
 	}
 
-	return {
+	const hooks: Awaited<ReturnType<Plugin>> = {
 		"chat.message": ({ sessionID }, { parts }) =>
 			swallowFailures(async () => {
 				const prompt = parts.flatMap((part) =>
@@ -291,4 +291,5 @@ export const AtuinPlugin: Plugin = async ({ directory }) => {
 				if (context) output.output += "\n\n" + context;
 			}),
 	};
+	return Promise.resolve(hooks);
 };

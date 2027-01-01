@@ -44,6 +44,12 @@ const KNOWN_TYPES = new Set([
 	"patch",
 ]);
 
+function summaryText(b: Block): string {
+	if (typeof b.summary === "string") return b.summary;
+	if (typeof b.summary?.summary === "string") return b.summary.summary;
+	return typeof b.text === "string" ? b.text : "";
+}
+
 function block(b: Block): Block {
 	switch (b?.type) {
 		case "text":
@@ -54,17 +60,8 @@ function block(b: Block): Block {
 				: { type: "reasoning" };
 		case "redacted_thinking":
 			return { type: "reasoning" };
-		case "summary": {
-			const text =
-				typeof b.summary === "string"
-					? b.summary
-					: typeof b.summary?.summary === "string"
-						? b.summary.summary
-						: typeof b.text === "string"
-							? b.text
-							: "";
-			return { type: "summary", text };
-		}
+		case "summary":
+			return { type: "summary", text: summaryText(b) };
 		case "tool_use":
 			return {
 				type: "tool_use",
@@ -140,7 +137,7 @@ function promptContext(threadId: string, cwd: string | undefined): Promise<strin
 }
 
 // atuin:prompt-hook:end
-export default function (amp: PluginAPI) {
+export default function atuin(amp: PluginAPI) {
 	// atuin:prompt-hook:begin
 	const workspaceCwd = () => {
 		const root = amp.system.workspaceRoot;

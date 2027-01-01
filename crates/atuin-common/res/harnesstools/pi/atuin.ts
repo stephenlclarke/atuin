@@ -159,7 +159,7 @@ function exitCodeFromResult(result: unknown, isError: boolean): number {
 				.join("\n")
 		: "";
 
-	const exited = text.match(/Command exited with code (\d+)\s*$/);
+	const exited = /Command exited with code (\d+)\s*$/.exec(text);
 	if (exited) return Number(exited[1]);
 	if (/Command aborted\]?\s*$/.test(text) || text.startsWith("[Command cancelled]")) return 130;
 	if (/Command timed out( after \S+ seconds)?\]?\s*$/.test(text)) return 124;

@@ -140,9 +140,7 @@ mod tests {
         let exports = |plugin: &str| -> Vec<String> {
             plugin.lines().filter(|l| l.starts_with("export ")).map(str::to_owned).collect()
         };
-        assert_eq!(exports(PLUGIN_1), [
-            "export const AtuinPlugin: Plugin = async ({ directory }) => {"
-        ]);
+        assert_eq!(exports(PLUGIN_1), ["export const AtuinPlugin: Plugin = ({ directory }) => {"]);
         assert_eq!(exports(PLUGIN_2), ["export default { id: \"atuin\", setup };"]);
     }
 

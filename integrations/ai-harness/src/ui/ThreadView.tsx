@@ -85,6 +85,12 @@ function ResumeText({ resume }: { resume: Resume }) {
  * A thread, read as markdown, with the key that pulls a summary of it in, and for one of this
  * machine's, the keys that resume it here or in `agents`.
  */
+function ThreadContent({ conversation, view }: { conversation: Outcome<Conversation> | null; view: Viewed }) {
+  if (conversation === null) return <Text tone="dim">Reading {Viewed.owner(view)}'s thread...</Text>
+  if (!conversation.isOk) return <Text>Could not read it: {conversation.reason}</Text>
+  return <ConversationMarkdown conversation={conversation.value} view={view} />
+}
+
 export function ThreadView({
   here,
   view,
@@ -119,13 +125,7 @@ export function ThreadView({
           <Markdown text={view.pulled} />
         </Column>
       )}
-      {conversation === null ? (
-        <Text tone="dim">Reading {Viewed.owner(view)}'s thread...</Text>
-      ) : conversation.isOk ? (
-        <ConversationMarkdown conversation={conversation.value} view={view} />
-      ) : (
-        <Text>Could not read it: {conversation.reason}</Text>
-      )}
+      <ThreadContent conversation={conversation} view={view} />
     </Column>
   )
 }

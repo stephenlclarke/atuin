@@ -31,7 +31,9 @@ export const SeenCard = {
     if (line === undefined) return undefined
     const words = line
       .slice(0, 120)
-      .replace(/\S*[/\\]\S*/g, ' ')
+      .split(/\s+/)
+      .filter(token => !token.includes('/') && !token.includes('\\'))
+      .join(' ')
       .replace(/\b0x[0-9a-f]+\b|\b\d[\d.:]*\b/gi, ' ')
       .split(/[^A-Za-z_'-]+/)
       .filter(word => word.length >= 3)

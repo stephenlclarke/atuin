@@ -6,6 +6,7 @@
   "author": "Atuin",
   "type": "module",
   "scripts": {
+    "test": "tsx --test tests/*.test.ts",
     "build": "tsx node_modules/@atuin/modkit-cli/src/main.ts build",
     "dev": "tsx node_modules/@atuin/modkit-cli/src/main.ts dev"
   },

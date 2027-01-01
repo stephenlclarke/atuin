@@ -78,7 +78,10 @@ function indexOfByte(text: string, offset: number): number {
   for (const char of text) {
     if (bytes >= offset) break
     const point = char.codePointAt(0) ?? 0
-    bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4
+    if (point < 0x80) bytes += 1
+    else if (point < 0x800) bytes += 2
+    else if (point < 0x10000) bytes += 3
+    else bytes += 4
     index += char.length
   }
   return index

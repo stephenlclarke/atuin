@@ -1,14 +1,16 @@
 use std::fs;
+use std::path::PathBuf;
 
 use jiff::Timestamp;
 use rstest::{fixture, rstest};
 use serde_json::Value;
 
 use super::session::{KimiState, Reader};
-use super::*;
+use super::{Harness as _, Kimi, RehydrateSession, native, restore, session};
 use crate::env::MockEnv;
 use crate::harnesstools::rehydrate::RehydrateMessage;
 use crate::harnesstools::session::{Content, Message as _, Role, SessionId};
+use crate::path::PathBufExt as _;
 
 const ID: &str = "session_5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
 const LOG: &str = include_str!("../../../tests/fixtures/kimi/wire.jsonl");

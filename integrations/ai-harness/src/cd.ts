@@ -14,9 +14,12 @@ export const Cd = {
    */
   leading: (command: string): string | undefined => {
     // `cd`'s own options (`-L`, `-P`, `-e`, `-@`) and the `--` that ends them come before the target.
-    const match = /^\s*cd\s+(?:-[LPe@]+\s+)*(?:--\s+)?("[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:$|&&|;|\|\||\n)/.exec(command)
-    const target = match?.[1]
-    if (target === undefined) return undefined
+    const prefix = /^\s*cd\s+(?:-[LPe@]+\s+)*(?:--\s+)?/.exec(command)
+    if (!prefix) return undefined
+    const rest = command.slice(prefix[0].length)
+    const match = /^("[^"]*"|'[^']*'|[^\s;&|]+)/.exec(rest)
+    if (!match || !/^\s*(?:$|&&|;|\|\||\n)/.test(rest.slice(match[0].length))) return undefined
+    const target = match[0]
     const dir = unquote(target)
     return dir === '' || dir.startsWith('-') || /[$`]/.test(dir) ? undefined : dir
   },
