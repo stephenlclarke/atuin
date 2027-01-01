@@ -1,4 +1,5 @@
 import * as v from 'valibot'
+import { excerpt } from './text'
 
 /** How much of a conversation the summary reads; past it the middle is left out. */
 const TRANSCRIPT_CHARS = 40_000
@@ -33,7 +34,7 @@ const isPartial = (conversation: Conversation): boolean => (conversation.next_cu
  * its role on the same line, so a fence at the very start of the text opens no block.
  */
 const cut = (text: string, chars: number): string => {
-  const kept = text.slice(0, chars)
+  const kept = excerpt(text, 0, chars)
   const fences = [...kept.matchAll(/^([ \t]*)(`{3,})/gmu)].filter(fence => fence.index !== 0)
   const opener = fences.length % 2 === 1 ? fences.at(-1) : undefined
   return opener === undefined ? `${kept}…` : `${kept}\n${opener[1] ?? ''}${opener[2] ?? '```'}\n${opener[1] ?? ''}…`
@@ -70,6 +71,6 @@ export const Conversation = {
       .join('\n\n')
     if (whole.length <= TRANSCRIPT_CHARS) return whole
     const half = TRANSCRIPT_CHARS / 2
-    return `${whole.slice(0, half)}\n\n[... middle left out ...]\n\n${whole.slice(-half)}`
+    return `${excerpt(whole, 0, half)}\n\n[... middle left out ...]\n\n${excerpt(whole, whole.length - half)}`
   },
 }

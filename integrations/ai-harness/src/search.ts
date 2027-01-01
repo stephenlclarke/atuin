@@ -1,4 +1,5 @@
 import * as v from 'valibot'
+import { excerpt } from './text'
 
 import { LocalThread } from './local-thread'
 import type { Shared } from './octavo'
@@ -67,8 +68,9 @@ function matchLine(text: string, at: number): string {
   // Where the match is once the whitespace before it is collapsed too.
   const match = text.slice(0, at).replace(/\s+/gu, ' ').length
   const from = Math.max(0, Math.min(match - LEAD_CHARS, line.length - LINE_CHARS))
-  const shown = line.slice(from, from + LINE_CHARS).trim()
-  return `${from > 0 ? '…' : ''}${shown}${from + LINE_CHARS < line.length ? '…' : ''}`
+  const end = from + LINE_CHARS
+  const shown = excerpt(line, from, end).trim()
+  return `${from > 0 ? '…' : ''}${shown}${end < line.length ? '…' : ''}`
 }
 
 /** The index in `text` of the UTF-8 byte `offset`. atuin gives where a match starts as a byte offset. */

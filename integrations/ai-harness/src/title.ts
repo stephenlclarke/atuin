@@ -1,3 +1,5 @@
+import { excerpt } from './text'
+
 // A line that marks the text rather than says something. For example, a carry-over note such as
 // `[the conversation before this is too long to carry over: ...]`, or a tag such as `<pasted_content id="1">`.
 const MARKER = /^(\[.*\]|<\/?[\w-]+(\s[^>]*)?>)$/u
@@ -41,5 +43,5 @@ export const Title = {
       .replace(/\s+/gu, ' '),
 
   /** `title` cut to `chars`, so that it sits on one line of a narrow pane. */
-  clipped: (title: string, chars: number): string => (title.length <= chars ? title : `${title.slice(0, chars - 1)}…`),
+  clipped: (title: string, chars: number): string => (title.length <= chars ? title : `${excerpt(title, 0, Math.max(0, chars - 1))}…`),
 }
