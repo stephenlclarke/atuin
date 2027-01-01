@@ -36,6 +36,7 @@ workflows:
         - 'actions/upload-artifact@v7'
     '.github/workflows/sonar.yml':
         - 'actions/checkout@v7'
+        - 'astral-sh/setup-uv@v8.3.2'
         - 'sonarsource/sonarqube-scan-action@v8.5.0'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'

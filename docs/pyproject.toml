@@ -9,7 +9,7 @@ dependencies = [
   "mkdocs-glightbox>=0.4",
   "mkdocs-redirects>=1.2.2",
   "mkdocs-llmstxt>=0.5",
-  "mkdocs-minify-plugin>=0.8",
+  "htmlmin2>=0.1.13",
   "mkdocs-git-committers-plugin-2>=2.5",
   "mike>=2.1",
   "mkdocs-macros-plugin>=1.0",
@@ -21,4 +21,7 @@ override-dependencies = [
 ]
 
 [dependency-groups]
+coverage = [
+    "coverage>=7.6,<8",
+]
 dev = []

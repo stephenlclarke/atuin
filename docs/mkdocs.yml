@@ -195,12 +195,9 @@ plugins:
           - integrations.md: Integrations with zsh-autosuggestions, zsh-vi-mode, ble.sh, and mcfly.
           - faq.md: Frequently asked questions - IDE terminals, history filtering, up-arrow, uninstalling.
           - uninstall.md: How to uninstall Atuin and remove all data.
-  - minify:
-      minify_html: true
-      minify_js: true
-      minify_css: true
-      htmlmin_opts:
-        remove_comments: true
+
+hooks:
+  - scripts/minify.py
 
 not_in_nav: |
   reference/hex.md

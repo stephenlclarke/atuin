@@ -21,7 +21,7 @@ runs:
       shell: bash
       working-directory: docs
       run: |
-        uv sync --locked --python 3.12
+        uv sync --locked --no-build --python 3.12
         echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
     - name: Configure git identity for mike
