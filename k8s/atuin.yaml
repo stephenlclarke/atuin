@@ -13,6 +13,7 @@ spec:
       labels:
         io.kompose.service: atuin
     spec:
+      automountServiceAccountToken: false
       containers:
         - args:
             - start
@@ -23,6 +24,8 @@ spec:
                   name: atuin-secrets
                   key: ATUIN_DB_URI
                   optional: false
+            - name: ATUIN_DB_PASSWORD_FILE
+              value: /run/secrets/atuin/ATUIN_DB_PASSWORD
             - name: ATUIN_HOST
               value: 0.0.0.0
             - name: ATUIN_PORT
@@ -35,9 +38,11 @@ spec:
             - containerPort: &port 8888
           resources:
             limits:
+              ephemeral-storage: 1Gi
               cpu: 250m
               memory: 1Gi
             requests:
+              ephemeral-storage: 100Mi
               cpu: 250m
               memory: 1Gi
           startupProbe:
@@ -58,6 +63,9 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 10
           volumeMounts:
+            - mountPath: /run/secrets/atuin
+              name: atuin-secrets
+              readOnly: true
             - mountPath: /config
               name: atuin-claim0
         - name: postgresql
@@ -81,15 +89,23 @@ spec:
                   optional: false
           resources:
             limits:
+              ephemeral-storage: 1Gi
               cpu: 250m
               memory: 1Gi
             requests:
+              ephemeral-storage: 100Mi
               cpu: 250m
               memory: 1Gi
           volumeMounts:
             - mountPath: /var/lib/postgresql/data/
               name: database
       volumes:
+        - name: atuin-secrets
+          secret:
+            secretName: atuin-secrets
+            items:
+              - key: ATUIN_DB_PASSWORD
+                path: ATUIN_DB_PASSWORD
         - name: database
           persistentVolumeClaim:
             claimName: database

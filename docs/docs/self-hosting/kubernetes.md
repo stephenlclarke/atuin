@@ -9,7 +9,13 @@
 
 You could host your own Atuin server using the Kubernetes platform.
 
-Create a [`secrets.yaml`](https://github.com/atuinsh/atuin/blob/main/k8s/secrets.yaml) file for the database credentials:
+Create a private `secrets.yaml` file. Set a unique, non-empty database
+password before you apply the Secret. Keep this file out of version control.
+Atuin reads the password from the mounted Secret file.
+
+The example below runs PostgreSQL as a separate Service named `postgres`.
+The repository's `k8s/atuin.yaml` runs PostgreSQL in the same pod as Atuin,
+so use the loopback address in `k8s/secrets.yaml` for that deployment.
 
 ```yaml
 apiVersion: v1
@@ -19,15 +25,13 @@ metadata:
 type: Opaque
 stringData:
   ATUIN_DB_USERNAME: atuin
-  ATUIN_DB_PASSWORD: seriously-insecure
-  ATUIN_HOST: "127.0.0.1"
-  ATUIN_PORT: "8888"
-  ATUIN_OPEN_REGISTRATION: "true"
-  ATUIN_DB_URI: "postgres://atuin:seriously-insecure@postgres/atuin"
+  # Set a unique password before applying this Secret. Keep the filled file private.
+  ATUIN_DB_PASSWORD: ""
+  ATUIN_DB_URI: "postgres://atuin@postgres:5432/atuin"
 immutable: true
 ```
 
-Create a [`atuin.yaml`](https://github.com/atuinsh/atuin/blob/main/k8s/atuin.yaml) file for the Atuin server. As with the Docker image, there is no `latest` tag, so substitute the "LATEST TAGGED RELEASE" from the [releases page](https://github.com/atuinsh/atuin/releases):
+Create an `atuin.yaml` file for the Atuin server. As with the Docker image, there is no `latest` tag, so substitute the "LATEST TAGGED RELEASE" from the [releases page](https://github.com/atuinsh/atuin/releases):
 
 ```yaml
 ---
@@ -35,7 +39,6 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: postgres
-  namespace: atuin
 spec:
   replicas: 1
   strategy:
@@ -48,6 +51,7 @@ spec:
       labels:
         io.kompose.service: postgres
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: postgresql
           image: postgres:14
@@ -76,9 +80,11 @@ spec:
                 command: ["/usr/local/bin/pg_ctl stop -D /var/lib/postgresql/data -w -t 60 -m fast"]
           resources:
             requests:
+              ephemeral-storage: 100Mi
               cpu: 100m
               memory: 100Mi
             limits:
+              ephemeral-storage: 1Gi
               cpu: 250m
               memory: 600Mi
           volumeMounts:
@@ -103,6 +109,7 @@ spec:
       labels:
         io.kompose.service: atuin
     spec:
+      automountServiceAccountToken: false
       containers:
         - args:
             - start
@@ -113,6 +120,8 @@ spec:
                   name: atuin-secrets
                   key: ATUIN_DB_URI
                   optional: false
+            - name: ATUIN_DB_PASSWORD_FILE
+              value: /run/secrets/atuin/ATUIN_DB_PASSWORD
             - name: ATUIN_HOST
               value: 0.0.0.0
             - name: ATUIN_PORT
@@ -125,15 +134,26 @@ spec:
             - containerPort: 8888
           resources:
             limits:
+              ephemeral-storage: 1Gi
               cpu: 250m
               memory: 1Gi
             requests:
+              ephemeral-storage: 100Mi
               cpu: 250m
               memory: 1Gi
           volumeMounts:
+            - mountPath: /run/secrets/atuin
+              name: atuin-secrets
+              readOnly: true
             - mountPath: /config
               name: atuin-claim0
       volumes:
+        - name: atuin-secrets
+          secret:
+            secretName: atuin-secrets
+            items:
+              - key: ATUIN_DB_PASSWORD
+                path: ATUIN_DB_PASSWORD
         - name: atuin-claim0
           persistentVolumeClaim:
             claimName: atuin-claim0
@@ -225,35 +245,6 @@ metadata:
 
 Note that this configuration will store the database folder _outside_ the Kubernetes cluster, in the folder `/Users/firstname.lastname/.kube/database` of the host system by configuring the `storageClassName` to be `manual`. In a real enterprise setup, you would probably want to store the database content permanently in the cluster, and not in the host system.
 
-You should also change the password string in `ATUIN_DB_PASSWORD` and
-`ATUIN_DB_URI` in the `secrets.yaml` file to a more secure one.
-
-!!! tip "Secure passwords"
-
-    For extra safety, we recommend using [Kubernetes
-    secrets](https://kubernetes.io/docs/concepts/configuration/secret/). Atuin
-    can read passwords from a file. Pass the path of the password file via the
-    `ATUIN_DB_PASSWORD_FILE` environment variable, and remove the password
-    from `ATUIN_DB_URI` in `secrets.yaml`
-    (`postgres://atuin@postgres/atuin`):
-
-    ```yaml
-    env:
-      - name: ATUIN_DB_PASSWORD_FILE
-        value: /run/secrets/atuin/ATUIN_DB_PASSWORD
-    volumeMounts:
-      - mountPath: /run/secrets/atuin
-        name: atuin-secrets
-        readOnly: true
-    volumes:
-      - name: atuin-secrets
-        secret:
-          secretName: atuin-secrets
-          items:
-            - key: ATUIN_DB_PASSWORD
-              path: ATUIN_DB_PASSWORD
-    ```
-
 Deploy the Atuin server using `kubectl`:
 
 ```shell
@@ -262,8 +253,6 @@ Deploy the Atuin server using `kubectl`:
                 -f ./secrets.yaml \
                 -f ./atuin.yaml
 ```
-
-The sample files above are also in the [k8s folder](https://github.com/atuinsh/atuin/tree/main/k8s) of the `atuin` repository.
 
 ## Service links
 
