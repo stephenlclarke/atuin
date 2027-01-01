@@ -57,13 +57,20 @@ jobs:
         with:
           node-version: '26.15.1'
           package-manager-cache: false
+      - name: Install the locked harness dependencies
+        working-directory: integrations/ai-harness
+        run: |
+          npm exec --yes --ignore-scripts --package=pnpm@12.6.0 -- pnpm install --frozen-lockfile --ignore-scripts
+          node_modules/.bin/tsc --noEmit
       - name: Check agent plugins with a private CLI
         run: |
-          node --test --experimental-test-coverage \
+          node --import ./integrations/ai-harness/tests/resolve.mjs --test --experimental-test-coverage \
             --test-coverage-include='crates/atuin-common/res/harnesstools/**/*.ts' \
+            --test-coverage-include='integrations/ai-harness/src/**/*.ts' \
             --test-reporter=spec --test-reporter-destination=stdout \
             --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/plugins.lcov" \
-            crates/atuin-common/tests/plugins.test.mjs
+            crates/atuin-common/tests/plugins.test.mjs integrations/ai-harness/tests/*.test.ts
+          grep -q '^SF:integrations/ai-harness/src/search.ts$' "$RUNNER_TEMP/plugins.lcov"
           grep -q '^SF:crates/atuin-common/res/harnesstools/' "$RUNNER_TEMP/plugins.lcov"
       - uses: astral-sh/setup-uv@v8.3.2
       - name: Install locked Python test dependencies
