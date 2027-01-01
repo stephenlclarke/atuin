@@ -85,30 +85,37 @@ def run_in_terminal(args):
     return result.returncode
 
 
-def verify(studio, film, backend, report):
+def run_player(args, backend, root, expected):
     master, slave = pty.openpty()
     try:
         window(slave, 26, 84)
-        args = [studio, "demo", film, "--software", "--fps", "10",
-                "--backend", backend, "--report", report]
-        env = dict(os.environ, TERM="xterm-256color")
+        env = dict(os.environ, TERM="xterm-256color", HOME=str(root),
+                   ATUIN_UPDATE_CHECK="false", ATUIN_AUTO_SYNC="false",
+                   ATUIN_DAEMON__SOCKET_PATH=str(root / "d.sock"),
+                   ATUIN_HOME=str(root), ATUIN_CONFIG_DIR=str(root))
         for name in ("TMUX", "TMUX_PANE", "SSH_TTY", "SSH_CONNECTION", "ZELLIJ"):
             env.pop(name, None)
         command = [sys.executable, __file__, "--session", *args]
-        with subprocess.Popen(command, stdin=slave, stdout=slave, env=env,
+        with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env,
                               start_new_session=True) as child:
             try:
                 restored = play(child, master, backend)
             finally:
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
-        if child.returncode != 4:
+        if child.returncode != expected:
             raise RuntimeError(f"{backend} returned {child.returncode}")
         if not restored:
             raise RuntimeError(f"{backend} did not restore the terminal")
     finally:
         os.close(master)
         os.close(slave)
+
+
+def verify(studio, film, backend, report):
+    args = [studio, "demo", film, "--software", "--fps", "10",
+            "--backend", backend, "--report", report]
+    run_player(args, backend, report.parent, 4)
     stats = json.loads(report.read_text())
     if stats["reason"] != "Quit" or not stats["backend"].startswith(backend):
         raise RuntimeError(stats)
@@ -122,4 +129,9 @@ if __name__ == "__main__":
         sys.exit(run_in_terminal(sys.argv[2:]))
     with tempfile.TemporaryDirectory() as directory:
         for protocol in ("kitty", "sixel"):
-            verify(sys.argv[1], sys.argv[2], protocol, Path(directory) / f"{protocol}.json")
+            if sys.argv[1] == "--cli":
+                run_player([sys.argv[2], "wrapped", "--mode", "gfx", "--demo", "typical"],
+                           protocol, Path(directory), 0)
+                print(protocol, "wrapped CLI restored the terminal")
+            else:
+                verify(sys.argv[1], sys.argv[2], protocol, Path(directory) / f"{protocol}.json")

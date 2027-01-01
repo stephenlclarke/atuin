@@ -127,10 +127,10 @@ impl Backstops {
         kill: Duration::from_secs(1),
     };
 
-    /// [`Self::DEFAULT`] with the side-car's 10 s for a slow GPU under [`Terminals::Any`].
+    /// [`Self::DEFAULT`] with the side-car's startup allowance under [`Terminals::Any`].
     const ANY_TERMINAL: Self = Self {
-        answer: Duration::from_secs(12),
-        answer_remote: Duration::from_secs(14),
+        answer: Duration::from_secs(crate::ANY_TERMINAL_GPU_SECONDS + 2),
+        answer_remote: Duration::from_secs(crate::ANY_TERMINAL_GPU_SECONDS + 4),
         ..Self::DEFAULT
     };
 }

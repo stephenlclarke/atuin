@@ -142,7 +142,8 @@ mod parent {
     const GPU_BUDGET: Duration = Duration::from_millis(1000);
     /// The GPU's time from spawn with [`Terminals::Any`], which plays on a slow GPU too. The
     /// driver's backstop for that case allows for it.
-    const ANY_TERMINAL_GPU_BUDGET: Duration = Duration::from_secs(10);
+    const ANY_TERMINAL_GPU_BUDGET: Duration =
+        Duration::from_secs(atuin_wrapped_film::ANY_TERMINAL_GPU_SECONDS);
 
     /// `ATUIN_WRAPPED_GFX_LOG=<path>`: tracing to that file, appended; nothing logs otherwise,
     /// since stderr is the parent's terminal.

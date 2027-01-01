@@ -14,6 +14,13 @@ pub use locate::{Locate, Located, locate};
 pub const COMMAND: [&str; 2] = ["wrapped-gfx", "play"];
 /// The side-car's flag for [`Terminals::Any`].
 pub const ANY_TERMINAL: &str = "--any-terminal";
+/// Startup time for explicit graphics mode. Unoptimised builds can take much
+/// longer to prepare the atlas and compile shaders on a software adapter.
+pub const ANY_TERMINAL_GPU_SECONDS: u64 = if cfg!(debug_assertions) {
+    90
+} else {
+    10
+};
 /// The protocol a parent of this version speaks.
 pub const PROTOCOL: u16 = 1;
 /// The protocols a side-car of this version accepts.
