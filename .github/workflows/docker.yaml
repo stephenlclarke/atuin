@@ -19,7 +19,28 @@ on:
         type: number
 
 jobs:
+  # The fork has no Depot runner. Verify main without publishing a package.
+  verify:
+    if: github.repository == 'stephenlclarke/atuin' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    concurrency:
+      group: fork-docker-main
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and smoke test the server image
+        run: |
+          docker build --check .
+          docker build --tag atuin-server:check .
+          docker run --rm --network none atuin-server:check --help
+
   publish:
+    if: github.repository != 'stephenlclarke/atuin' || github.event_name != 'push' || github.ref != 'refs/heads/main'
     concurrency:
       group: ${{ inputs.tag || github.ref }}-docker
       cancel-in-progress: true
@@ -37,7 +58,7 @@ jobs:
 
       - name: Get Repo Owner
         id: get_repo_owner
-        run: echo "REPO_OWNER=$(echo ${{ github.repository_owner }} | tr '[:upper:]' '[:lower:]')" > $GITHUB_ENV
+        run: echo "REPO_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
 
       - uses: depot/setup-action@v1
 
