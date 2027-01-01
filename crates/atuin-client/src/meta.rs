@@ -331,69 +331,34 @@ impl MetaStore {
             return Ok(());
         }
 
-        // host_id — validate as UUID
-        let host_id_path = data_dir.join(LEGACY_HOST_ID_FILENAME);
-        if host_id_path.exists()
-            && let Ok(value) = fs_err::read_to_string(&host_id_path)
-        {
-            let value = value.trim();
-            if !value.is_empty() {
-                if Uuid::from_str(value).is_ok() {
-                    self.set(KEY_HOST_ID, value).await?;
-                } else {
-                    warn!("skipping migration of host_id: invalid UUID {value:?}");
-                }
+        if let Some(value) = legacy_value(data_dir, LEGACY_HOST_ID_FILENAME).await {
+            if Uuid::from_str(&value).is_ok() {
+                self.set(KEY_HOST_ID, &value).await?;
+            } else {
+                warn!("skipping migration of host_id: invalid UUID {value:?}");
             }
         }
 
-        // last_sync_time — validate as RFC3339
-        let sync_path = data_dir.join(LEGACY_LAST_SYNC_FILENAME);
-        if sync_path.exists()
-            && let Ok(value) = fs_err::read_to_string(&sync_path)
-        {
-            let value = value.trim();
-            if !value.is_empty() {
-                if value.parse::<Timestamp>().is_ok() {
-                    self.set(KEY_LAST_SYNC, value).await?;
-                } else {
-                    warn!("skipping migration of last_sync_time: invalid RFC3339 {value:?}");
-                }
+        for (filename, key) in [
+            (LEGACY_LAST_SYNC_FILENAME, KEY_LAST_SYNC),
+            (LEGACY_LAST_VERSION_CHECK_FILENAME, KEY_LAST_VERSION_CHECK),
+        ] {
+            let Some(value) = legacy_value(data_dir, filename).await else {
+                continue;
+            };
+            if value.parse::<Timestamp>().is_ok() {
+                self.set(key, &value).await?;
+            } else {
+                warn!("skipping migration of {filename}: invalid RFC3339 {value:?}");
             }
         }
 
-        // last_version_check_time — validate as RFC3339
-        let version_check_path = data_dir.join(LEGACY_LAST_VERSION_CHECK_FILENAME);
-        if version_check_path.exists()
-            && let Ok(value) = fs_err::read_to_string(&version_check_path)
-        {
-            let value = value.trim();
-            if !value.is_empty() {
-                if value.parse::<Timestamp>().is_ok() {
-                    self.set(KEY_LAST_VERSION_CHECK, value).await?;
-                } else {
-                    warn!(
-                        "skipping migration of last_version_check_time: invalid RFC3339 {value:?}"
-                    );
-                }
-            }
+        if let Some(value) = legacy_value(data_dir, LEGACY_LATEST_VERSION_FILENAME).await {
+            self.set(KEY_LATEST_VERSION, &value).await?;
         }
 
-        // latest_version — no strict validation, just non-empty
-        let latest_version_path = data_dir.join(LEGACY_LATEST_VERSION_FILENAME);
-        if latest_version_path.exists()
-            && let Ok(value) = fs_err::read_to_string(&latest_version_path)
-        {
-            let value = value.trim();
-            if !value.is_empty() {
-                self.set(KEY_LATEST_VERSION, value).await?;
-            }
-        }
-
-        // session token — no strict validation, just non-empty
-        let session_path = data_dir.join(LEGACY_SESSION_FILENAME);
-        if session_path.exists()
-            && let Ok(value) = fs_err::read_to_string(&session_path)
-        {
+        // Keep the token in a zeroising buffer, including any surrounding whitespace.
+        if let Ok(value) = tokio::fs::read_to_string(data_dir.join(LEGACY_SESSION_FILENAME)).await {
             let value = SecretString::from(value);
             let token = value.expose_secret().trim();
             if !token.is_empty() {
@@ -405,6 +370,12 @@ impl MetaStore {
 
         Ok(())
     }
+}
+
+async fn legacy_value(data_dir: &Path, filename: &str) -> Option<String> {
+    let raw = tokio::fs::read_to_string(data_dir.join(filename)).await.ok()?;
+    let value = raw.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 #[cfg(test)]
@@ -544,6 +515,29 @@ mod tests {
 
         assert_eq!(store.get(KEY_HOST_ID).await.unwrap(), Some(host_id));
         assert!(store.get(KEY_FILES_MIGRATED).await.unwrap().is_some());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn legacy_values_are_validated_independently_and_imported_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let timestamp = "2026-01-01T00:00:00Z";
+        std::fs::write(dir.join(LEGACY_HOST_ID_FILENAME), "invalid").unwrap();
+        std::fs::write(dir.join(LEGACY_LAST_SYNC_FILENAME), "yesterday").unwrap();
+        std::fs::write(dir.join(LEGACY_LAST_VERSION_CHECK_FILENAME), timestamp).unwrap();
+        std::fs::write(dir.join(LEGACY_LATEST_VERSION_FILENAME), " 1.2.3\n").unwrap();
+        std::fs::write(dir.join(LEGACY_SESSION_FILENAME), " \n").unwrap();
+        let store = MetaStore::new(dir.join("meta.db"), dir, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(store.get(KEY_HOST_ID).await.unwrap(), None);
+        assert_eq!(store.get(KEY_LAST_SYNC).await.unwrap(), None);
+        assert_eq!(store.get(KEY_LAST_VERSION_CHECK).await.unwrap().as_deref(), Some(timestamp));
+        assert_eq!(store.latest_version().await.unwrap().as_deref(), Some("1.2.3"));
+        assert!(store.session_token().await.unwrap().is_none());
+
+        std::fs::write(dir.join(LEGACY_LATEST_VERSION_FILENAME), "4.5.6").unwrap();
+        store.migrate_files(dir).await.unwrap();
+        assert_eq!(store.latest_version().await.unwrap().as_deref(), Some("1.2.3"));
     }
 
     #[rstest]
