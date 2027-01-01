@@ -7,8 +7,8 @@
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 rig_up() {
-  local home=$1/laptop
-  setup_claude_with_mcp "$home" "$2"
+  local home=$1/laptop theme=$2
+  setup_claude_with_mcp "$home" "$theme"
   env -i HOME="$home" PATH="$home/bin:/usr/bin:/bin" \
     atuin setup --only --mcp >/dev/null 2>&1
 }

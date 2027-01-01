@@ -23,7 +23,7 @@ section ":package: Fetch anyvm ${ANYVM_VERSION}" \
   "$ANYVM_SHA256" /tmp/anyvm.py
 
 profile=dev
-if [ "${BUILDKITE_SOURCE:-}" = schedule ]; then
+if [[ "${BUILDKITE_SOURCE:-}" == schedule ]]; then
   profile=release
 fi
 

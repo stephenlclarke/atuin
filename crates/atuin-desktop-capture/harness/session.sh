@@ -12,7 +12,7 @@ set -u
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 # The workspace root, which holds target/.
 REPO=$(cd "$HARNESS/../../.." && pwd)
-[ $# -ge 2 ] || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+(( $# >= 2 )) || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 KIND=$1
 SCENARIO=$2
 shift 2
@@ -20,9 +20,9 @@ case $SCENARIO in
 */*) ;;
 *) SCENARIO=$HARNESS/scenarios/$SCENARIO.sh ;;
 esac
-[ -f "$SCENARIO" ] || { echo "no scenario $SCENARIO" >&2; exit 2; }
+[[ -f "$SCENARIO" ]] || { echo "no scenario $SCENARIO" >&2; exit 2; }
 ATUIN=${ATUIN:-$REPO/target/release/atuin}
-[ -x "$ATUIN" ] && [ -x "$(dirname "$ATUIN")/atuin-desktop-capture" ] || {
+[[ -x "$ATUIN" ]] && [[ -x "$(dirname "$ATUIN")/atuin-desktop-capture" ]] || {
     echo "build atuin and its helper first: cargo build --release -p atuin --features desktop-capture" >&2
     exit 2
 }
@@ -53,7 +53,7 @@ unset DISPLAY WAYLAND_DISPLAY SWAYSOCK DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRE
 # that session, so the run ends by signalling the whole session, even when the run is
 # interrupted.
 end_session() {
-    [ -n "${session:-}" ] || return 0
+    [[ -n "${session:-}" ]] || return 0
     pkill -s "$session" 2> /dev/null
     for _ in $(seq 50); do pgrep -s "$session" > /dev/null || break; sleep 0.1; done
     pkill -KILL -s "$session" 2> /dev/null
@@ -68,5 +68,5 @@ wait "$session"
 status=$?
 end_session
 cat "$W/result.txt" 2>/dev/null
-[ $status -eq 124 ] && echo "(the session timed out after ${TIMEOUT:-120} s)"
+(( status == 124 )) && echo "(the session timed out after ${TIMEOUT:-120} s)"
 exit $status

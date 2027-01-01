@@ -35,7 +35,7 @@ tar --zstd -xf test-archive/tests-linux.tar.zst target/debug/atuin \
 # real directories, since rust-embed rejects files that resolve outside its
 # folder.
 built=$(cat test-archive/checkout-linux.txt)
-if [ "$built" != "$PWD" ]; then
+if [[ "$built" != "$PWD" ]]; then
   for dir in crates/*/i18n; do
     mkdir -p "$built/$dir"
     cp -R "$dir/." "$built/$dir"
@@ -46,7 +46,7 @@ fi
 # pipeline gets: the public atuin pipeline renders the rest.
 tapes=()
 for tape in demos/*.tape; do
-  if [ "$tape" = demos/threads.tape ] && [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+  if [[ "$tape" == demos/threads.tape ]] && [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
     echo "No ANTHROPIC_API_KEY, so leaving out $tape"
     continue
   fi

@@ -50,9 +50,10 @@ wait_socket() {
     return 1
 }
 status_is() {
+    local pattern=$1
     local deadline=$((SECONDS + WAIT_SECONDS))
     while [ $SECONDS -lt $deadline ]; do
-        "$ATUIN" desktop-capture status 2>&1 | grep -qE "$1" && return 0
+        "$ATUIN" desktop-capture status 2>&1 | grep -qE "$pattern" && return 0
         sleep 0.1
     done
     return 1
@@ -92,7 +93,10 @@ mark() { echo "$($PY -c 'import time; print(time.time_ns() // 1_000_000)') $*" >
 # The scenarios pass records an application at times.
 # shellcheck disable=SC2120
 records() { $PY "$T/records.py" "$W" "$@"; }
-segment_id() { records | sed -nE "s/^[a-z]+ ([0-9a-f-]{36}): ($1).*/\1/p" | head -1; }
+segment_id() {
+    local pattern=$1
+    records | sed -nE "s/^[a-z]+ ([0-9a-f-]{36}): ($pattern).*/\1/p" | head -1
+}
 find_segment() {
     "$ATUIN" desktop-capture search --limit 1 --style ndjson "$@" 2> /dev/null \
         | $PY -c 'import json, sys; line = sys.stdin.readline(); print(json.loads(line)["segment"] if line else "")'

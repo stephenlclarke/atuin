@@ -14,9 +14,10 @@ browser() { # executable profile language arguments...
         --password-store=basic --lang="$language" "$@" > /dev/null 2>&1 &
 }
 both_windows() { # executable profile language private-flag
-    browser "$1" "$2" "$3" "file://$P/long.html"
+    local executable=$1 profile=$2 language=$3 private_flag=$4
+    browser "$executable" "$profile" "$language" "file://$P/long.html"
     sleep 10
-    browser "$1" "$2" "$3" "$4" "file://$P/rich.html"
+    browser "$executable" "$profile" "$language" "$private_flag" "file://$P/rich.html"
     sleep 8
 }
 
@@ -48,10 +49,12 @@ echo "== the second round"
 cat "$W/captured.txt"
 echo
 in_file() { # description file pattern
-    if grep -qE "$3" "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fi
+    local description=$1 file=$2 pattern=$3
+    if grep -qE "$pattern" "$file"; then echo "ok    $description"; else echo "FAIL  $description"; fi
 }
 not_in_file() {
-    if grep -qE "$3" "$2"; then echo "FAIL  $1"; else echo "ok    $1"; fi
+    local description=$1 file=$2 pattern=$3
+    if grep -qE "$pattern" "$file"; then echo "FAIL  $description"; else echo "ok    $description"; fi
 }
 in_file "the normal Firefox window is captured" "$W/excluded.txt" ': Firefox — #infra - Chat'
 in_file "the normal Chromium window is captured" "$W/excluded.txt" ': Chromium — Reference manual'

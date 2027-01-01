@@ -12,12 +12,12 @@ vale sync
 # through). Keep the status so a crash can't pass as "no warnings".
 status=0
 out=$(vale --output=line --minAlertLevel=warning docs/docs) || status=$?
-if [ -n "$out" ]; then
+if [[ -n "$out" ]]; then
   echo "$out"
   echo "+++ :rotating_light: Vale reported $(printf '%s\n' "$out" | wc -l | tr -d ' ') warning(s) or error(s)"
   exit 1
 fi
-if [ "$status" -ne 0 ]; then
+if (( status != 0 )); then
   echo "+++ :rotating_light: Vale exited with status $status without reporting any alerts (see its errors above)"
   exit "$status"
 fi

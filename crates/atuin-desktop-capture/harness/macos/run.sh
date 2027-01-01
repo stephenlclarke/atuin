@@ -33,15 +33,15 @@
 # The scenarios quit Safari and TwoWin. `private` also sets Brave's language for the run, and
 # puts the old language back when the run ends.
 set -u
-[ $# -ge 1 ] || { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+(( $# >= 1 )) || { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 SCENARIO=$1
 shift
 HARNESS=$(cd "$(dirname "$0")/.." && pwd)
 ATUIN=${ATUIN:-$(command -v atuin)}
-[ -n "$ATUIN" ] || { echo "no atuin on PATH: set ATUIN" >&2; exit 2; }
+[[ -n "$ATUIN" ]] || { echo "no atuin on PATH: set ATUIN" >&2; exit 2; }
 SIGNED=$HOME/.atuin/desktop-capture
-if [ -z "${HELPER:-}" ]; then
-    if [ -f "$SIGNED/signing.name" ]; then
+if [[ -z "${HELPER:-}" ]]; then
+    if [[ -f "$SIGNED/signing.name" ]]; then
         HELPER=$SIGNED/$(cat "$SIGNED/signing.name")
     else
         HELPER=$(dirname "$ATUIN")/atuin-desktop-capture
@@ -66,7 +66,7 @@ source "$HARNESS/lib/capture.sh"
 # Each scenario adds the commands that undo what it changed outside $W.
 undo=()
 finish() {
-    [ -n "${DAEMON:-}" ] && "$ATUIN" daemon stop > /dev/null 2>&1
+    [[ -n "${DAEMON:-}" ]] && "$ATUIN" daemon stop > /dev/null 2>&1
     local command
     for command in ${undo[@]+"${undo[@]}"}; do eval "$command"; done
     undo=()
@@ -101,7 +101,7 @@ launch-before)
 background)
     pkill -x TwoWin; sleep 1
     open ~/TwoWin.app; sleep 3
-    [ "${1:-front}" = behind ] && { open -a TextEdit "$NOTE"; sleep 2; }
+    [[ "${1:-front}" == behind ]] && { open -a TextEdit "$NOTE"; sleep 2; }
     capture_start 'apps = "all"' || exit 1; sleep 40
     capture_stop; pkill -x TwoWin
     records TwoWin
@@ -109,7 +109,7 @@ background)
 spaces)
     pkill -x TwoWin; sleep 2
     open ~/TwoWin.app --args "${1:-normal}"; sleep 7
-    [ "${2:-twowin}" = textedit ] && { open -a TextEdit "$NOTE"; sleep 2; }
+    [[ "${2:-twowin}" == textedit ]] && { open -a TextEdit "$NOTE"; sleep 2; }
     for window in Front Background; do
         axdrive attrs TwoWin "$window" 2>&1 | grep -E '^(AXTitle|AXMinimized|AXFullScreen) =|no element'
     done
@@ -153,20 +153,22 @@ private)
     undo+=('pkill -f -- "$profiles"; pkill -x Safari; sleep 2; rm -rf "$profiles"')
     # The browsers live in /Applications or in the account's own ~/Applications.
     app_exe() { # application executable
+        local app=$1 executable=$2
         local dir
         for dir in /Applications "$HOME/Applications"; do
-            [ -x "$dir/$1.app/Contents/MacOS/$2" ] && { echo "$dir/$1.app/Contents/MacOS/$2"; return; }
+            [[ -x "$dir/$app.app/Contents/MacOS/$executable" ]] && { echo "$dir/$app.app/Contents/MacOS/$executable"; return; }
         done
-        echo "$1 isn't installed in /Applications or ~/Applications" >&2
+        echo "$app isn't installed in /Applications or ~/Applications" >&2
         return 1
     }
     chromium_both() { # application private-flag
-        local exe profile="$profiles/$1"
-        exe=$(app_exe "$1" "$1") || exit 1
+        local app=$1 private_flag=$2
+        local exe profile="$profiles/$app"
+        exe=$(app_exe "$app" "$app") || exit 1
         "$exe" --user-data-dir="$profile" --no-first-run --no-default-browser-check \
             "file://$PAGES/long.html" > /dev/null 2>&1 &
         sleep 10
-        "$exe" --user-data-dir="$profile" "$2" "file://$PAGES/rich.html" > /dev/null 2>&1 &
+        "$exe" --user-data-dir="$profile" "$private_flag" "file://$PAGES/rich.html" > /dev/null 2>&1 &
         sleep 8
     }
     pkill -x Safari; sleep 2
@@ -184,7 +186,7 @@ private)
     chromium_both "Google Chrome" --incognito
     chromium_both "Microsoft Edge" --inprivate
     brave_languages=$(defaults read com.brave.Browser AppleLanguages 2> /dev/null)
-    if [ -n "$brave_languages" ]; then
+    if [[ -n "$brave_languages" ]]; then
         # shellcheck disable=SC2016 # finish expands the variables when it runs the command
         undo+=('defaults write com.brave.Browser AppleLanguages "$brave_languages"')
     else
@@ -242,15 +244,15 @@ terminals)
     # shellcheck disable=SC2016 # finish expands the variables when it runs the command
     undo+=('pkill -f -- "$profile"; pkill -x Safari; sleep 2; rm -rf "$profile"')
     chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    [ -x "$chrome" ] || chrome="$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    [[ -x "$chrome" ]] || chrome="$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     pkill -x Safari; sleep 2
     capture_start 'apps = "all"' 'poll_interval = "0s"' || exit 1; sleep 2
     "$chrome" --user-data-dir="$profile" --no-first-run --no-default-browser-check \
         "file://$PAGES/terminal.html" > /dev/null 2>&1 &
     sleep 12
     open -a Safari "file://$PAGES/terminal.html"; sleep 12
-    if [ -n "${XTERM:-}" ]; then
-        cp -r "$XTERM" "$PAGES/xterm"
+    if [[ -n "${XTERM:-}" ]]; then
+        cp -RH "$XTERM" "$PAGES/xterm"
         "$chrome" --user-data-dir="$profile" --new-window "file://$PAGES/xterm.html" \
             > /dev/null 2>&1 &
         sleep 12
@@ -272,7 +274,7 @@ terminals)
         else
             fail "$app gets a segment"
         fi
-        if [ -n "${XTERM:-}" ]; then
+        if [[ -n "${XTERM:-}" ]]; then
             if grep -qE ": $app — xterm.js terminal" <<< "$(records)"; then
                 pass "$app reads the xterm.js page"
             else
@@ -292,7 +294,7 @@ terminals)
     else
         pass "no stored text holds the terminal's marker"
     fi
-    if [ -z "$hits" ]; then
+    if [[ -z "$hits" ]]; then
         pass "a search for the marker finds nothing"
     else
         fail "a search for the marker finds nothing"

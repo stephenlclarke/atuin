@@ -13,7 +13,8 @@ records
 echo "$text"
 echo
 shows() {
-    if grep -qxF "$2" <<< "$text"; then echo "ok    $1"; else echo "FAIL  $1"; fi
+    local description=$1 expected=$2
+    if grep -qxF "$expected" <<< "$text"; then echo "ok    $description"; else echo "FAIL  $description"; fi
 }
 [ -n "$segment" ] && echo "ok    the page gets a segment" || echo "FAIL  the page gets a segment"
 shows "blanks between words and beside a link are read" "Yes! Atuin is an excellent tool."

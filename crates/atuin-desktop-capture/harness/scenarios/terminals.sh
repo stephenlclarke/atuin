@@ -11,7 +11,7 @@ sleep 4
 firefox_ "file://$P/terminal.html"
 sleep 8
 if [ -n "${XTERM:-}" ]; then
-    cp -r "$XTERM" "$P/xterm"
+    cp -RH "$XTERM" "$P/xterm"
     # Firefox reads the tab in the background. A second Chromium is an application of its own,
     # which the sweep reads.
     firefox_more --new-tab "file://$P/xterm.html"
@@ -52,7 +52,8 @@ records | grep -v unchanged
 echo "$texts" | grep -E 'KEEPME|terminal|TERMPROBE' | sort | uniq -c
 echo
 holds() {
-    if grep -qF "$2" <<< "$texts"; then echo "ok    $1"; else echo "FAIL  $1"; fi
+    local description=$1 expected=$2
+    if grep -qF "$expected" <<< "$texts"; then echo "ok    $description"; else echo "FAIL  $description"; fi
 }
 holds "the text beside the terminal is kept" "KEEPME-777"
 holds "the text after the terminal is kept" "KEEPME-888"

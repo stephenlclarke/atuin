@@ -25,8 +25,8 @@ section ":arrow_down: Download the tests" \
 # rejects files whose canonical path is outside its folder. The old path
 # becomes a symlink, for the agent.
 built=$(cat "test-archive/checkout-${os}.txt")
-if [ "$built" != "$PWD" ]; then
-  if [ -e "$built" ]; then
+if [[ "$built" != "$PWD" ]]; then
+  if [[ -e "$built" ]]; then
     echo "+++ :rotating_light: $built already exists on this agent"
     exit 1
   fi

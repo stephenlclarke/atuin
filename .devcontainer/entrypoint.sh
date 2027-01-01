@@ -17,15 +17,15 @@ sudo /usr/sbin/sshd || echo "WARN: sshd failed to start; use kubectl exec"
 # Cloned in the background so the shell is usable immediately — watch progress
 # with `tail -f /workspaces/.clone.log`. Private repos need GH_TOKEN; gh acts as
 # the git credential helper so the token is never written to disk.
-if [ -n "${SBX_REPOS:-}" ]; then
-  if [ -n "${GH_TOKEN:-}" ]; then
+if [[ -n "${SBX_REPOS:-}" ]]; then
+  if [[ -n "${GH_TOKEN:-}" ]]; then
     gh auth setup-git || echo "WARN: gh auth setup-git failed; private clones will fail"
   fi
   read -ra _repos <<<"$SBX_REPOS"
   (
     for repo in "${_repos[@]}"; do
       dest="/workspaces/${repo##*/}"
-      if [ -e "$dest" ]; then
+      if [[ -e "$dest" ]]; then
         echo "skip ${repo} (already present)"
         continue
       fi
@@ -39,7 +39,7 @@ fi
 
 # ---- optional: dotfiles ----
 # If DOTFILES_REPO is set (via template env), clone + run install script once.
-if [ -n "${DOTFILES_REPO:-}" ] && [ ! -d "$HOME/.dotfiles" ]; then
+if [[ -n "${DOTFILES_REPO:-}" ]] && [[ ! -d "$HOME/.dotfiles" ]]; then
   git clone --depth 1 "${DOTFILES_REPO}" "$HOME/.dotfiles" && \
     ( cd "$HOME/.dotfiles" && ( ./install.sh || ./setup.sh || true ) )
 fi

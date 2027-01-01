@@ -12,7 +12,7 @@
 set -euo pipefail
 
 target=${CARGO_TARGET_DIR:-target}
-[ -d "$target" ] || exit 0
+[[ -d "$target" ]] || exit 0
 
 before=$(du -sh "$target" | cut -f1)
 

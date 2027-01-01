@@ -23,7 +23,7 @@ Linux)
   ;;
 esac
 
-if [ -z "$pids" ]; then
+if [[ -z "$pids" ]]; then
   echo "No process holds a pty that we can see."
   exit 0
 fi

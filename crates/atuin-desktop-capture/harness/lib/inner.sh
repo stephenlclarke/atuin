@@ -43,11 +43,12 @@ wayland_env() {
 }
 
 wait_for() {
+    local file=$1
     for _ in $(seq 100); do
-        [ -e "$1" ] && return 0
+        [[ -e "$file" ]] && return 0
         sleep 0.1
     done
-    echo "timed out waiting for $1" >&2
+    echo "timed out waiting for $file" >&2
     return 1
 }
 
@@ -78,9 +79,15 @@ x11)
     xfwm4 >> "$W/display.log" 2>&1 &
     sleep 1
     CHROMIUM_PLATFORM=x11
-    focus() { xdotool search --class "$1" | tail -1 | xargs -r -I{} xdotool windowactivate --sync {}; }
+    focus() {
+        local app=$1
+        xdotool search --class "$app" | tail -1 | xargs -r -I{} xdotool windowactivate --sync {}
+    }
     windows() { xdotool search --onlyvisible --name . getwindowname %@ 2>/dev/null; }
-    type_text() { xdotool type --delay 50 "$1"; }
+    type_text() {
+        local text=$1
+        xdotool type --delay 50 "$text"
+    }
     ;;
 kwin | kwin-xwayland)
     start_a11y_bus
@@ -100,7 +107,8 @@ kwin | kwin-xwayland)
     fi
     export WAYLAND_DISPLAY=wayland-h
     focus() {
-        sed "s/@APP@/$1/g" "$T/kwin-focus.js.in" > "$W/focus.js"
+        local app=$1
+        sed "s/@APP@/$app/g" "$T/kwin-focus.js.in" > "$W/focus.js"
         local id
         id=$(gdbus call --session --dest org.kde.KWin --object-path /Scripting \
             --method org.kde.kwin.Scripting.loadScript "$W/focus.js" "focus-$RANDOM" | tr -dc 0-9)
@@ -120,7 +128,7 @@ mutter | gnome)
     export XDG_CURRENT_DESKTOP=GNOME
     if [ "$KIND" = gnome ]; then
         mkdir -p "$HOME/.local/share/gnome-shell/extensions"
-        cp -r "$HARNESS/gnome/desktop-capture-test@atuin.sh" "$HOME/.local/share/gnome-shell/extensions/"
+        cp -R "$HARNESS/gnome/desktop-capture-test@atuin.sh" "$HOME/.local/share/gnome-shell/extensions/"
         gsettings set org.gnome.shell enabled-extensions "['desktop-capture-test@atuin.sh']"
         gsettings set org.gnome.shell disable-extension-version-validation true
         gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
@@ -138,8 +146,9 @@ mutter | gnome)
     $PY "$T/mutter-keyboard.py" hold 100000 > "$W/keyboard.log" 2>&1 &
     if [ "$KIND" = gnome ]; then
         focus() {
+            local app=$1
             gdbus call --session --dest sh.atuin.DesktopCaptureTest --object-path /sh/atuin/DesktopCaptureTest \
-                --method sh.atuin.DesktopCaptureTest.Focus "$1" > /dev/null
+                --method sh.atuin.DesktopCaptureTest.Focus "$app" > /dev/null
         }
         windows() {
             gdbus call --session --dest sh.atuin.DesktopCaptureTest --object-path /sh/atuin/DesktopCaptureTest \
@@ -149,7 +158,10 @@ mutter | gnome)
         focus() { echo "focusing a window is not available in mutter" >&2; return 1; }
         windows() { echo "listing windows is not available in mutter" >&2; }
     fi
-    type_text() { $PY "$T/mutter-keyboard.py" type "$1"; }
+    type_text() {
+        local text=$1
+        $PY "$T/mutter-keyboard.py" type "$text"
+    }
     ;;
 sway)
     start_a11y_bus
@@ -168,7 +180,10 @@ sway)
     # GTK 3 counts a window as active only when it has the keyboard focus, and a headless
     # sway doesn't have a keyboard until a client adds a virtual one.
     wtype -s 100000000 > "$W/keyboard.log" 2>&1 &
-    focus() { swaymsg -q "[app_id=\"(?i)$1\"] focus"; }
+    focus() {
+        local app=$1
+        swaymsg -q "[app_id=\"(?i)$app\"] focus"
+    }
     windows() {
         swaymsg -t get_tree | $PY -c '
 import json, sys
@@ -179,7 +194,10 @@ def walk(node):
         walk(child)
 walk(json.load(sys.stdin))'
     }
-    type_text() { wtype "$1"; }
+    type_text() {
+        local text=$1
+        wtype "$text"
+    }
     ;;
 *)
     echo "unknown kind of session: $KIND" >&2
@@ -210,16 +228,27 @@ chromium_() {
 }
 on_x11() { GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb "$@"; }
 expect() {
-    if records | grep -qE "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fi
+    local description=$1 pattern=$2
+    if records | grep -qE "$pattern"; then echo "ok    $description"; else echo "FAIL  $description"; fi
 }
 expect_none() {
-    if records | grep -qE "$2"; then echo "FAIL  $1"; else echo "ok    $1"; fi
+    local description=$1 pattern=$2
+    if records | grep -qE "$pattern"; then echo "FAIL  $description"; else echo "ok    $description"; fi
 }
-check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fi; }
+check() {
+    local description=$1 expression=$2
+    if eval "$expression"; then echo "ok    $description"; else echo "FAIL  $description"; fi
+}
 can_focus() { [ "$KIND" != mutter ]; }
 can_type() { case $KIND in kwin | kwin-xwayland) false ;; *) true ;; esac; }
-select_tab() { $PY "$T/select-tab.py" "$1" "$2"; }
-wait_window() { $PY "$T/wait-window.py" "$1" "${2:-10}"; }
+select_tab() {
+    local app=$1 tab=$2
+    $PY "$T/select-tab.py" "$app" "$tab"
+}
+wait_window() {
+    local app=$1
+    $PY "$T/wait-window.py" "$app" "${2:-10}"
+}
 expected_login_files() {
     local count=2
     [ -d /etc/X11/Xsession.d ] && count=$((count + 1))

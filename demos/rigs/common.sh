@@ -3,11 +3,12 @@
 
 # A git checkout of fixtures/repo at $1.
 make_repo() {
-  mkdir -p "$(dirname "$1")"
-  cp -R fixtures/repo "$1"
-  git -C "$1" init -q -b main
-  git -C "$1" add -A
-  git -C "$1" -c user.name=demo -c user.email=demo@example.com \
+  local repo=$1
+  mkdir -p "$(dirname "$repo")"
+  cp -R fixtures/repo "$repo"
+  git -C "$repo" init -q -b main
+  git -C "$repo" add -A
+  git -C "$repo" -c user.name=demo -c user.email=demo@example.com \
     commit -q -m 'Initial commit'
 }
 
@@ -15,13 +16,14 @@ make_repo() {
 # mode notice, the API key prompt (it asks about the key's last 20
 # characters), and trust for the folder $2. $3 is the theme.
 configure_claude() {
-  cat >"$1/.claude.json" <<JSON
+  local home=$1 project=$2 theme=$3
+  cat >"$home/.claude.json" <<JSON
 {
   "hasCompletedOnboarding": true,
   "hasSeenAutoDefaultNotice": true,
-  "theme": "$3",
+  "theme": "$theme",
   "customApiKeyResponses": { "approved": ["${ANTHROPIC_API_KEY: -20}"], "rejected": [] },
-  "projects": { "$2": { "hasTrustDialogAccepted": true } }
+  "projects": { "$project": { "hasTrustDialogAccepted": true } }
 }
 JSON
 }
@@ -31,13 +33,13 @@ JSON
 # install is left to the caller, as it must run before any daemon starts.
 #   CLAUDE_BIN  (default: claude in PATH)
 setup_claude_with_mcp() {
-  local home=$1 claude_bin
+  local home=$1 theme=$2 claude_bin
   : "${ANTHROPIC_API_KEY:?this demo runs claude, which needs it}"
   claude_bin=$(command -v "${CLAUDE_BIN:-claude}")
   cp -R fixtures/laptop/. "$home/"
   make_repo "$home/src/atuin"
   ln -s "$claude_bin" "$home/bin/claude"
-  configure_claude "$home" "$home/src/atuin" "$2"
+  configure_claude "$home" "$home/src/atuin" "$theme"
   mkdir -p "$home/.claude"
   echo '{ "permissions": { "allow": ["mcp__atuin"] } }' >"$home/.claude/settings.json"
   shell_env+=(ATUIN_HOST_NAME=laptop ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
@@ -47,16 +49,17 @@ setup_claude_with_mcp() {
 # Turns on thread capture and the daemon in HOME $1, its socket in that HOME.
 # Any more lines for the [daemon] table follow on stdin.
 configure_daemon() {
-  cat >>"$1/.config/atuin/config.toml" <<TOML
+  local home=$1
+  cat >>"$home/.config/atuin/config.toml" <<TOML
 
 [threads]
 enabled = true
 
 [daemon]
 enabled = true
-socket_path = "$1/d.sock"
+socket_path = "$home/d.sock"
 TOML
-  cat >>"$1/.config/atuin/config.toml"
+  cat >>"$home/.config/atuin/config.toml"
 }
 
 # Starts the daemon under the environment in "$@", logging to $work/<host>-daemon.log.

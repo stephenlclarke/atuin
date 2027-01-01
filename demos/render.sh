@@ -19,10 +19,13 @@
 set -euo pipefail
 
 demos=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-absolute() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+absolute() {
+  local path=$1
+  echo "$(cd "$(dirname "$path")" && pwd)/$(basename "$path")"
+}
 
 atuin_bin=${ATUIN_BIN:-$demos/../target/debug/atuin}
-if [ ! -x "$atuin_bin" ]; then
+if [[ ! -x "$atuin_bin" ]]; then
   echo "No atuin at $atuin_bin. Run cargo build -p atuin, or set ATUIN_BIN."
   exit 1
 fi
@@ -33,23 +36,25 @@ betamax=$(command -v "${BETAMAX:-betamax}")
 # oldest first) as zsh extended history that ends a few minutes ago, so ages
 # read naturally.
 seed_history() {
+  local history_file=$1
   local spacing_s=3187 now count i=0 exit duration command
   now=$(date +%s)
-  count=$(wc -l <"$1")
+  count=$(wc -l <"$history_file")
   while IFS=$'\t' read -r exit duration command; do
     printf ': %d:%d;%s\n' $((now - (count - i) * spacing_s)) "$duration" "$command"
     i=$((i + 1))
-  done <"$1"
+  done <"$history_file"
 }
 
 # SQL giving each command of fixtures/history.tsv its exit code, which zsh's
 # history doesn't keep.
 history_exits() {
+  local history_file=$1
   local exit duration command
   while IFS=$'\t' read -r exit duration command; do
     printf "UPDATE history SET exit = %d WHERE command = '%s';\n" \
       "$exit" "${command//\'/\'\'}"
-  done <"$1"
+  done <"$history_file"
 }
 
 # A HOME seeded from fixtures/home, plus fixtures/<overlay> when given, with
@@ -59,7 +64,7 @@ make_home() {
   local home=$1 overlay=${2:-}
   mkdir -p "$home"
   cp -R fixtures/home/. "$home/"
-  [ -z "$overlay" ] || cp -R "fixtures/$overlay/." "$home/"
+  [[ -z "$overlay" ]] || cp -R "fixtures/$overlay/." "$home/"
   mkdir -p "$home/bin" "$home/.local/share/fonts" "$home/Library"
   ln -s "$atuin_bin" "$home/bin/atuin"
   cp fonts/*.ttf "$home/.local/share/fonts/"
@@ -75,7 +80,7 @@ make_home() {
 # Whatever render is underway when this exits, interrupted or failed.
 work='' rig=''
 cleanup() {
-  [ -n "$work" ] || return 0
+  [[ -n "$work" ]] || return 0
   ! declare -F rig_down >/dev/null || rig_down "$work"
   # Twice: an agent betamax just killed can write its config after the first.
   rm -rf "$work" 2>/dev/null || true
@@ -87,7 +92,7 @@ trap cleanup EXIT
 
 cd "$demos"
 mkdir -p out
-if [ $# -eq 0 ]; then
+if (( $# == 0 )); then
   set -- *.tape
 fi
 
@@ -95,7 +100,7 @@ for tape in "$@"; do
   demo=$(basename "$tape" .tape)
 
   rig=
-  if [ -f "rigs/$demo.sh" ]; then
+  if [[ -f "rigs/$demo.sh" ]]; then
     rig=rigs/$demo.sh
   fi
 
@@ -113,7 +118,7 @@ for tape in "$@"; do
 
     shell_env=(HOME="$home" PATH="$home/bin:/usr/bin:/bin" TERM=xterm-256color
       LANG=C.UTF-8 TZ=UTC HISTFILE="$home/.zsh_history")
-    if [ -n "$rig" ]; then
+    if [[ -n "$rig" ]]; then
       # shellcheck source=/dev/null # one of rigs/
       source "$rig"
       rig_up "$work" "$theme_name"
@@ -125,6 +130,6 @@ for tape in "$@"; do
       "$betamax" run --quiet --failure-dir out/failures "$home/demo.tape" ||
       status=$?
     cleanup
-    [ "$status" -eq 0 ] || exit "$status"
+    (( status == 0 )) || exit "$status"
   done
 done
