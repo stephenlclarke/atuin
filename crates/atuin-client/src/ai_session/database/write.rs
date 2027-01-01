@@ -504,6 +504,96 @@ impl AiSessionDatabase {
         })
     }
 
+    fn update_attribution_and_terms(
+        conn: &Connection,
+        msg: &Message,
+        session: i64,
+        rowid: i64,
+        before: Option<&SessionKey>,
+        after: Option<&SessionKey>,
+        gained_parent: bool,
+    ) -> Result<(), DbError> {
+        let harness = msg.session.harness as i64;
+        let session_id = msg.session.session.as_ref();
+        let regrouped = before.is_none()
+            || gained_parent
+            || msg.turn_id.is_some()
+            || after.map(|a| a.started_at) != before.map(|b| b.started_at);
+        let mut recount: BTreeSet<(i64, String)> = if regrouped {
+            Self::take_regrouped_calls(conn)?.into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        if let Some(usage) = &msg.usage {
+            match &msg.turn_id {
+                Some(turn) => {
+                    recount.insert((harness, turn.clone()));
+                }
+                // A row outside any model call counts on its own.
+                None => {
+                    let tokens = Self::fold_usage(Some(usage));
+                    Self::add_usage(conn, harness, session_id, tokens, 1)?;
+                }
+            }
+        }
+        // Which session owns a call shared with others depends on each claimant's start and
+        // ancestry: when either moves, every call this session claims is attributed afresh.
+        let existed = before.is_some();
+        let msg_cwd = msg.cwd.as_ref().map(|p| p.to_string_lossy());
+        let meta_introduced = before.is_some_and(|b| {
+            (msg_cwd.is_some() && msg_cwd.as_deref() != b.cwd.as_deref())
+                || (msg.git_branch.is_some() && msg.git_branch != b.git_branch)
+                || (msg.model.is_some() && msg.model != b.model)
+        });
+        let meta_changed = match (before, after) {
+            (None, Some(_)) => true,
+            (Some(b), Some(a)) => {
+                b.title != a.title
+                    || b.cwd != a.cwd
+                    || b.git_branch != a.git_branch
+                    || b.model != a.model
+            }
+            _ => false,
+        };
+        if let Some(before) = before
+            && after.map(SessionKey::rank) != Some(before.rank())
+        {
+            let turns: Vec<String> = query_scalar(
+                "SELECT DISTINCT turn_id FROM messages WHERE session = ? AND usage_present = 1 \
+                 AND turn_id IS NOT NULL",
+            )
+            .bind(session)
+            .fetch_all(conn)?;
+            recount.extend(turns.into_iter().map(|turn| (harness, turn)));
+        }
+        for (harness, turn) in &recount {
+            Self::attribute_call(conn, *harness, turn)?;
+        }
+
+        // A new directory, branch or model keeps the values from earlier messages searchable.
+        // A title change also advances the revision so readers ignore a stale title.
+        if (meta_changed || meta_introduced)
+            && let Some(after) = after
+        {
+            let meta = if existed {
+                Self::all_session_meta_text(conn, session, after)?
+            } else {
+                Self::session_meta_text(
+                    after.cwd.as_deref(),
+                    after.git_branch.as_deref(),
+                    after.model.as_deref(),
+                )
+            };
+            query("INSERT OR REPLACE INTO session_terms(session, changed, meta) VALUES (?, ?, ?)")
+                .bind(session)
+                .bind(rowid)
+                .bind(&meta)
+                .execute(conn)?;
+        }
+        Ok(())
+    }
+
     /// Returns the new sequence and whether this row started the session, or None for a duplicate.
     fn append_in(
         conn: &Connection,
@@ -728,84 +818,17 @@ impl AiSessionDatabase {
         }
         // Only the steps above regroup (`regrouped` is empty between transactions), so a row
         // that took none of them has nothing to take: most rows, and a query saved on each.
-        let regrouped = before.is_none()
-            || gained_parent
-            || msg.turn_id.is_some()
-            || after.as_ref().map(|a| a.started_at) != before.as_ref().map(|b| b.started_at);
-        let mut recount: BTreeSet<(i64, String)> = if regrouped {
-            Self::take_regrouped_calls(conn)?.into_iter().collect()
-        } else {
-            BTreeSet::new()
-        };
+        Self::update_attribution_and_terms(
+            conn,
+            msg,
+            session,
+            rowid,
+            before.as_ref(),
+            after.as_ref(),
+            gained_parent,
+        )?;
 
-        if let Some(usage) = &msg.usage {
-            match &msg.turn_id {
-                Some(turn) => {
-                    recount.insert((harness, turn.clone()));
-                }
-                // A row outside any model call counts on its own.
-                None => {
-                    let tokens = Self::fold_usage(Some(usage));
-                    Self::add_usage(conn, harness, session_id, tokens, 1)?;
-                }
-            }
-        }
-        // Which session owns a call shared with others depends on each claimant's start and
-        // ancestry: when either moves, every call this session claims is attributed afresh.
-        let existed = before.is_some();
-        let msg_cwd = msg.cwd.as_ref().map(|p| p.to_string_lossy());
-        let meta_introduced = before.as_ref().is_some_and(|b| {
-            (msg_cwd.is_some() && msg_cwd.as_deref() != b.cwd.as_deref())
-                || (msg.git_branch.is_some() && msg.git_branch != b.git_branch)
-                || (msg.model.is_some() && msg.model != b.model)
-        });
-        let meta_changed = match (&before, &after) {
-            (None, Some(_)) => true,
-            (Some(b), Some(a)) => {
-                b.title != a.title
-                    || b.cwd != a.cwd
-                    || b.git_branch != a.git_branch
-                    || b.model != a.model
-            }
-            _ => false,
-        };
-        if let Some(before) = &before
-            && after.as_ref().map(SessionKey::rank) != Some(before.rank())
-        {
-            let turns: Vec<String> = query_scalar(
-                "SELECT DISTINCT turn_id FROM messages WHERE session = ? AND usage_present = 1 \
-                 AND turn_id IS NOT NULL",
-            )
-            .bind(session)
-            .fetch_all(conn)?;
-            recount.extend(turns.into_iter().map(|turn| (harness, turn)));
-        }
-        for (harness, turn) in &recount {
-            Self::attribute_call(conn, *harness, turn)?;
-        }
-
-        // A new directory, branch or model keeps the values from earlier messages searchable.
-        // A title change also advances the revision so readers ignore a stale title.
-        if (meta_changed || meta_introduced)
-            && let Some(after) = &after
-        {
-            let meta = if existed {
-                Self::all_session_meta_text(conn, session, after)?
-            } else {
-                Self::session_meta_text(
-                    after.cwd.as_deref(),
-                    after.git_branch.as_deref(),
-                    after.model.as_deref(),
-                )
-            };
-            query("INSERT OR REPLACE INTO session_terms(session, changed, meta) VALUES (?, ?, ?)")
-                .bind(session)
-                .bind(rowid)
-                .bind(&meta)
-                .execute(conn)?;
-        }
-
-        Ok(Some((rowid, !existed)))
+        Ok(Some((rowid, before.is_none())))
     }
 
     /// Every distinct `cwd`, `git_branch`, and `model` recorded across `session`'s messages (plus

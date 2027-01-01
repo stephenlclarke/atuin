@@ -805,6 +805,57 @@ impl Sqlite {
         Ok(res.0)
     }
 
+    fn apply_query_tokens(
+        sql: &mut SqlBuilder,
+        query: &str,
+        search_mode: DbSearchMode,
+        regexes: &mut Vec<String>,
+    ) {
+        let mut is_or = false;
+        for token in QueryTokenizer::new(query) {
+            // TODO smart case mode could be made configurable like in fzf
+            let op = if token.has_uppercase() {
+                PatternOp::Glob
+            } else {
+                PatternOp::Like
+            };
+            let any = op.any();
+            let param = match token {
+                QueryToken::Regex(r) => {
+                    regexes.push(String::from(r));
+                    continue;
+                }
+                QueryToken::Or => {
+                    if is_or {
+                        format!("{any}|{any}")
+                    } else {
+                        is_or = true;
+                        continue;
+                    }
+                }
+                QueryToken::MatchStart(term, _) => {
+                    format!("{}{any}", op.escape(term))
+                }
+                QueryToken::MatchEnd(term, _) => {
+                    format!("{any}{}", op.escape(term))
+                }
+                QueryToken::MatchFull(term, _) => {
+                    format!("{any}{}{any}", op.escape(term))
+                }
+                QueryToken::Match(term, _) => {
+                    if search_mode == DbSearchMode::FullText {
+                        format!("{any}{}{any}", op.escape(term))
+                    } else {
+                        term.split("").map(|c| op.escape(c)).join(any)
+                    }
+                }
+            };
+
+            sql.fuzzy_condition("command", param, token.is_inverse(), op, is_or);
+            is_or = false;
+        }
+    }
+
     fn build_search_sql(
         search_mode: DbSearchMode,
         filter: FilterMode,
@@ -849,49 +900,7 @@ impl Sqlite {
         match search_mode {
             DbSearchMode::Prefix => sql.and_where_like_left("command", query.replace('*', "%")),
             DbSearchMode::FullText | DbSearchMode::Fuzzy => {
-                let mut is_or = false;
-                for token in QueryTokenizer::new(query) {
-                    // TODO smart case mode could be made configurable like in fzf
-                    let op = if token.has_uppercase() {
-                        PatternOp::Glob
-                    } else {
-                        PatternOp::Like
-                    };
-                    let any = op.any();
-                    let param = match token {
-                        QueryToken::Regex(r) => {
-                            regexes.push(String::from(r));
-                            continue;
-                        }
-                        QueryToken::Or => {
-                            if is_or {
-                                format!("{any}|{any}")
-                            } else {
-                                is_or = true;
-                                continue;
-                            }
-                        }
-                        QueryToken::MatchStart(term, _) => {
-                            format!("{}{any}", op.escape(term))
-                        }
-                        QueryToken::MatchEnd(term, _) => {
-                            format!("{any}{}", op.escape(term))
-                        }
-                        QueryToken::MatchFull(term, _) => {
-                            format!("{any}{}{any}", op.escape(term))
-                        }
-                        QueryToken::Match(term, _) => {
-                            if search_mode == DbSearchMode::FullText {
-                                format!("{any}{}{any}", op.escape(term))
-                            } else {
-                                term.split("").map(|c| op.escape(c)).join(any)
-                            }
-                        }
-                    };
-
-                    sql.fuzzy_condition("command", param, token.is_inverse(), op, is_or);
-                    is_or = false;
-                }
+                Self::apply_query_tokens(&mut sql, query, search_mode, &mut regexes);
 
                 &mut sql
             }
