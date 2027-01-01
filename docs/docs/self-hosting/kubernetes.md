@@ -11,7 +11,16 @@ You could host your own Atuin server using the Kubernetes platform.
 
 Create a private `secrets.yaml` file. Set a unique, non-empty database
 password before you apply the Secret. Keep this file out of version control.
-Atuin reads the password from the mounted Secret file.
+Atuin reads the password from the mounted Secret file. Use a server
+release that supports `ATUIN_DB_PASSWORD_FILE`.
+
+If you already have an immutable Secret with a password in `ATUIN_DB_URI`,
+create a new Secret under a different name. Keep the existing database
+password in `ATUIN_DB_PASSWORD` and remove it from the URI. Update every
+Secret reference, including the volume and any backup jobs, then apply
+the deployments. Check that Atuin connects before you retire the old
+Secret. Changing the Secret alone does not rotate an existing PostgreSQL
+password.
 
 The example below runs PostgreSQL as a separate Service named `postgres`.
 The repository's `k8s/atuin.yaml` runs PostgreSQL in the same pod as Atuin,
@@ -52,6 +61,7 @@ spec:
         io.kompose.service: postgres
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
       containers:
         - name: postgresql
           image: postgres:14
@@ -72,12 +82,6 @@ spec:
                   name: atuin-secrets
                   key: ATUIN_DB_USERNAME
                   optional: false
-          lifecycle:
-            preStop:
-              exec:
-                # This ensures graceful shutdown see: https://stackoverflow.com/a/75829325/3437018
-                # Potentially consider using a `StatefulSet` instead of a `Deployment`
-                command: ["/usr/local/bin/pg_ctl stop -D /var/lib/postgresql/data -w -t 60 -m fast"]
           resources:
             requests:
               ephemeral-storage: 100Mi
@@ -293,6 +297,7 @@ spec:
     spec:
       template:
         spec:
+          automountServiceAccountToken: false
           containers:
           - name: atuin-db-backup-pg-dump
             image: postgres:14
