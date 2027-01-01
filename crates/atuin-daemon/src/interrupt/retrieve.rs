@@ -596,20 +596,19 @@ fn collapse_whitespace(text: &str, max_chars: usize) -> String {
     clip_chars(&collapsed, max_chars)
 }
 
-fn format_local_tail(
-    git_branch: Option<&str>,
-    last_reply: Option<&str>,
-    messages: &[(u64, Role, Vec<Content>)],
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(branch) = git_branch
-        && !branch.is_empty()
-        && branch != "HEAD"
-        && branch != "main"
-    {
-        parts.push(format!("branch: {branch}"));
+// The candidate's existing excerpt already includes role labels. Preserve it
+// verbatim if the fetched messages contain only hidden or empty blocks.
+fn format_tail(visible: &[(&str, String)], previous: Option<&str>) -> String {
+    if visible.is_empty() {
+        return previous.unwrap_or_default().to_owned();
     }
+    let start = visible.len().saturating_sub(5);
+    let lines: Vec<_> =
+        visible[start..].iter().map(|(role, body)| format!("[{role}] {body}")).collect();
+    clip_chars(&lines.join("\n"), MAX_TAIL_CHARS)
+}
 
+fn format_local_tail(previous: Option<&str>, messages: &[(u64, Role, Vec<Content>)]) -> String {
     let meaningful: Vec<(&str, String)> = messages
         .iter()
         .filter_map(|(_, role, content)| {
@@ -656,16 +655,7 @@ fn format_local_tail(
         })
         .collect();
 
-    if !meaningful.is_empty() {
-        let start = meaningful.len().saturating_sub(5);
-        for (role, body) in &meaningful[start..] {
-            parts.push(format!("[{role}] {body}"));
-        }
-    } else if let Some(reply) = last_reply.map(str::trim).filter(|r| !r.is_empty()) {
-        parts.push(format!("[assistant] {}", collapse_whitespace(reply, 500)));
-    }
-
-    clip_chars(&parts.join("\n"), MAX_TAIL_CHARS)
+    format_tail(&meaningful, previous)
 }
 
 #[cfg(feature = "octavo")]
@@ -692,21 +682,9 @@ fn format_hub_uuid(id: Option<&atuin_octavo::pb::UuidV7>) -> Option<String> {
 }
 
 #[cfg(feature = "octavo")]
-fn format_hub_tail(
-    thread: &atuin_octavo::pb::Thread,
-    messages: &[atuin_octavo::pb::ThreadMessage],
-) -> String {
+fn format_hub_tail(previous: Option<&str>, messages: &[atuin_octavo::pb::ThreadMessage]) -> String {
     use atuin_octavo::pb::content_block::Block;
     use atuin_octavo::pb::thread_message::Role as HubRole;
-
-    let mut parts = Vec::new();
-    if let Some(branch) = thread.git_branch.as_deref()
-        && !branch.is_empty()
-        && branch != "HEAD"
-        && branch != "main"
-    {
-        parts.push(format!("branch: {branch}"));
-    }
 
     let meaningful: Vec<(&str, String)> = messages
         .iter()
@@ -745,18 +723,7 @@ fn format_hub_tail(
         })
         .collect();
 
-    if !meaningful.is_empty() {
-        let start = meaningful.len().saturating_sub(5);
-        for (role, body) in &meaningful[start..] {
-            parts.push(format!("[{role}] {body}"));
-        }
-    } else if let Some(reply) =
-        thread.last_reply.as_deref().map(str::trim).filter(|r| !r.is_empty())
-    {
-        parts.push(format!("[assistant] {}", collapse_whitespace(reply, 500)));
-    }
-
-    clip_chars(&parts.join("\n"), MAX_TAIL_CHARS)
+    format_tail(&meaningful, previous)
 }
 
 /// Direct in-process retriever using `atuin-daemon`'s own `AiSessionDatabase`, `HistoryDatabase`,
@@ -1385,7 +1352,7 @@ async fn fetch_tails(
         if let (Some(ai_db), Some(handle)) = (local, &item.local_handle)
             && let Ok(tail_msgs) = ai_db.conversation_tail(handle, 20).await
         {
-            let tail = format_local_tail(None, item.thread.tail_excerpt.as_deref(), &tail_msgs);
+            let tail = format_local_tail(item.thread.tail_excerpt.as_deref(), &tail_msgs);
             if !tail.is_empty() {
                 item.thread.tail_excerpt = Some(tail);
             }
@@ -1400,11 +1367,7 @@ async fn fetch_tails(
             && reached_end
             && !msgs.is_empty()
         {
-            let stub_thread = atuin_octavo::pb::Thread {
-                last_reply: item.thread.tail_excerpt.clone(),
-                ..Default::default()
-            };
-            let tail = format_hub_tail(&stub_thread, &msgs);
+            let tail = format_hub_tail(item.thread.tail_excerpt.as_deref(), &msgs);
             if !tail.is_empty() {
                 item.thread.tail_excerpt = Some(tail);
             }
@@ -1871,5 +1834,132 @@ atuin.config = { org = "other" }"#,
         assert_eq!(hits[0].local_handle.as_ref(), Some(&fork_handle));
         assert_eq!(hits[0].root_local.as_ref(), Some(&root_handle));
         assert!(DaemonRetriever::session_allowed_by_privacy(&offline, &root_handle, &ai_db).await);
+    }
+    #[rstest]
+    fn hidden_local_messages_keep_the_existing_excerpt() {
+        let excerpt = "[assistant] already formatted";
+        let msgs = [(1, Role::Assistant, vec![Content::ReasoningSummary { tokens: Some(12) }])];
+        assert_eq!(format_local_tail(Some(excerpt), &msgs), excerpt);
+    }
+
+    #[rstest]
+    fn the_tail_keeps_only_the_last_five_visible_messages() {
+        use atuin_common::harnesstools::session::{ToolCallId, ToolResult};
+        let messages = [
+            (1, Role::User, vec![Content::Text("old".into())]),
+            (2, Role::System, vec![Content::Summary("A summary".into())]),
+            (3, Role::User, vec![Content::Text(" fix\n it ".into())]),
+            (4, Role::Assistant, vec![Content::Error("failed".into())]),
+            (5, Role::Tool, vec![Content::ToolResult(ToolResult {
+                call: ToolCallId::from("t".to_owned()),
+                output: serde_json::json!("retry"),
+                error: true,
+            })]),
+            (6, Role::Other("review".into()), vec![Content::Text("done".into())]),
+            (7, Role::Assistant, vec![Content::Text(" ".into())]),
+        ];
+        assert_eq!(
+            format_local_tail(None, &messages),
+            "[system] A summary\n[user] fix it\n[assistant] failed\n[tool] retry\n[review] done"
+        );
+    }
+
+    #[cfg(feature = "octavo")]
+    #[rstest]
+    fn hidden_hub_messages_keep_the_existing_excerpt() {
+        use atuin_octavo::pb::ThreadMessage;
+        let excerpt = "[assistant] previous";
+        assert_eq!(format_hub_tail(Some(excerpt), &[ThreadMessage::default()]), excerpt);
+    }
+
+    #[cfg(feature = "octavo")]
+    #[rstest]
+    fn hub_tail_preserves_roles_and_skips_empty_content() {
+        use atuin_octavo::pb::content_block::Block;
+        use atuin_octavo::pb::thread_message::Role as Remote;
+        use atuin_octavo::pb::{self};
+        let msg = |role: Remote, block: Block| pb::ThreadMessage {
+            role: role as i32,
+            content: vec![pb::ContentBlock {
+                block: Some(block),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let messages = [
+            msg(Remote::System, Block::Summary(" report ".into())),
+            msg(Remote::User, Block::Text("what\nfailed?".into())),
+            msg(
+                Remote::Tool,
+                Block::ToolResult(pb::content_block::ToolResult {
+                    output: Some("timeout".into()),
+                    ..Default::default()
+                }),
+            ),
+            msg(Remote::Assistant, Block::Failure("retry".into())),
+            msg(Remote::Other, Block::Text("done".into())),
+        ];
+        assert_eq!(
+            format_hub_tail(None, &messages),
+            "[system] report\n[user] what failed?\n[tool] timeout\n[assistant] retry\n[msg] done"
+        );
+    }
+
+    #[cfg(feature = "octavo")]
+    #[rstest]
+    fn hub_candidates_only_offer_inspection_for_resolvable_ids() {
+        use atuin_octavo::pb;
+        let id = uuid::Uuid::now_v7();
+        let session = |id: &str| {
+            Some(pb::HarnessSession {
+                session_id: id.into(),
+                harness: "pi".into(),
+                ..Default::default()
+            })
+        };
+        let hit = |thread| pb::ThreadHit {
+            thread: Some(thread),
+            ..Default::default()
+        };
+        let native = pb::Thread {
+            session: session("local"),
+            preview: Some("preview".into()),
+            ..Default::default()
+        };
+        let remote = pb::Thread {
+            id: Some(pb::UuidV7 {
+                value: id.as_bytes().to_vec(),
+            }),
+            session: session("child"),
+            parent: session("parent"),
+            last_reply: Some("  this\nworked ".into()),
+            title: Some("title".into()),
+            started_at: Some(prost_types::Timestamp::default()),
+            ..Default::default()
+        };
+        let mut full = hit(remote);
+        full.snippet = Some(pb::Snippet {
+            segments: vec![pb::snippet::Segment {
+                text: "match".into(),
+                matched: true,
+            }],
+            ..Default::default()
+        });
+        let found = hub_hits_to_candidates(
+            vec![pb::ThreadHit::default(), hit(pb::Thread::default()), hit(native), full],
+            Some("team"),
+        );
+        assert_eq!(found.len(), 2);
+        let first = &found[0].thread;
+        assert_eq!(first.thread_id, "local");
+        assert_eq!(first.snippet, "preview");
+        assert!(first.inspect_tool.is_none());
+        let second = &found[1].thread;
+        assert_eq!(second.thread_id, id.to_string());
+        assert_eq!(second.snippet, "match");
+        assert_eq!(second.org_slug.as_deref(), Some("team"));
+        assert_eq!(second.parent_session_id.as_deref(), Some("parent"));
+        assert_eq!(second.tail_excerpt.as_deref(), Some("[assistant] this worked"));
+        assert!(matches!(second.inspect_tool, Some(InspectTool::GetThread)));
     }
 }
