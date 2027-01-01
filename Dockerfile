@@ -1,5 +1,5 @@
 FROM lukemathwalker/cargo-chef:latest-rust-slim-bookworm@sha256:b4b459d305bee99c8f8200212c46276108af90b0501386e1339336c2e03c81a2 AS chef
-WORKDIR app
+WORKDIR /app
 
 # Build with the toolchain pinned in rust-toolchain.toml, not the image's.
 COPY rust-toolchain.toml .
@@ -32,7 +32,7 @@ LABEL org.opencontainers.image.source="https://github.com/atuinsh/atuin" \
 RUN useradd -c 'atuin user' atuin && mkdir /config && chown atuin:atuin /config
 # ca-certificates for webhooks to work, curl for the healthcheck
 RUN apt update && apt install --no-install-recommends ca-certificates curl libssl3 -y && rm -rf /var/lib/apt/lists/*
-WORKDIR app
+WORKDIR /app
 
 USER atuin
 
