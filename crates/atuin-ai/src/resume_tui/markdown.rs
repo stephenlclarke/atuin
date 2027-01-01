@@ -796,6 +796,34 @@ impl<'a> Renderer<'a> {
             Some(Line::from(Span::styled(gutter.trim_end().to_owned(), self.styles.muted)));
     }
 
+    fn bold_cell(cell: &[Span<'static>]) -> Vec<Span<'static>> {
+        cell.iter()
+            .map(|s| Span::styled(s.content.clone(), s.style.add_modifier(Modifier::BOLD)))
+            .collect()
+    }
+
+    fn flat_rows(table: &Table, sep: &Span<'static>) -> Vec<Vec<Span<'static>>> {
+        table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut line = Vec::new();
+                for (c, cell) in row.iter().enumerate() {
+                    if c > 0 {
+                        line.push(sep.clone());
+                    }
+                    if i == 0 && table.header {
+                        line.extend(Self::bold_cell(cell));
+                    } else {
+                        line.extend(cell.iter().cloned());
+                    }
+                }
+                line
+            })
+            .collect()
+    }
+
     /// A table as an aligned grid, or row by row when the columns don't fit.
     fn table_lines(&mut self, table: &Table) {
         let (first, rest) = self.prefixes();
@@ -803,11 +831,7 @@ impl<'a> Renderer<'a> {
         if cols == 0 {
             return;
         }
-        let bold = |cell: &[Span<'static>]| -> Vec<Span<'static>> {
-            cell.iter()
-                .map(|s| Span::styled(s.content.clone(), s.style.add_modifier(Modifier::BOLD)))
-                .collect()
-        };
+
         let sep = Span::styled(" │ ", self.styles.muted);
         let avail =
             self.opts.width.saturating_sub(spans_width(&fit_prefix(&rest, self.opts.width)));
@@ -826,25 +850,7 @@ impl<'a> Renderer<'a> {
 
         if self.flat || avail < seps + 3 * cols {
             // Too narrow for a grid: each row on its own, cells run together.
-            let rows: Vec<Vec<Span<'static>>> = table
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    let mut line = Vec::new();
-                    for (c, cell) in row.iter().enumerate() {
-                        if c > 0 {
-                            line.push(sep.clone());
-                        }
-                        if i == 0 && table.header {
-                            line.extend(bold(cell));
-                        } else {
-                            line.extend(cell.iter().cloned());
-                        }
-                    }
-                    line
-                })
-                .collect();
+            let rows = Self::flat_rows(table, &sep);
             self.emit_block(&first, &rest, &rows, true);
             return;
         }
@@ -873,7 +879,7 @@ impl<'a> Renderer<'a> {
                 }
                 let cell = row.get(c).map(Vec::as_slice).unwrap_or_default();
                 let cell = if header {
-                    bold(cell)
+                    Self::bold_cell(cell)
                 } else {
                     cell.to_vec()
                 };
@@ -1067,6 +1073,55 @@ fn fit_prefix(prefix: &[Span<'static>], width: usize) -> Vec<Span<'static>> {
     out
 }
 
+struct Cell<'c> {
+    g: &'c str,
+    style: Style,
+    width: usize,
+}
+
+fn is_space(c: &Cell<'_>) -> bool {
+    c.g.chars().all(char::is_whitespace)
+}
+fn trim_spaces(cells: &mut Vec<Cell<'_>>) {
+    while cells.last().is_some_and(is_space) {
+        cells.pop();
+    }
+}
+fn line_of(prefix: &[Span<'static>], cells: &[Cell<'_>]) -> Line<'static> {
+    let mut spans = prefix.to_vec();
+    let mut body = Vec::new();
+    for c in cells {
+        push_merged(&mut body, c.g, c.style);
+    }
+    spans.extend(body);
+    Line::from(spans)
+}
+
+fn carry_word<'a>(cur: &mut Vec<Cell<'a>>, space: Option<usize>, cell: &Cell<'_>) -> Vec<Cell<'a>> {
+    match space {
+        Some(at) if !is_space(cell) => cur.split_off(at + 1),
+        _ => Vec::new(),
+    }
+}
+
+fn push_cell<'a>(
+    cur: &mut Vec<Cell<'a>>,
+    cur_width: &mut usize,
+    space: &mut Option<usize>,
+    cell: Cell<'a>,
+    skip_leading: bool,
+) {
+    if cur.is_empty() && skip_leading && is_space(&cell) {
+        // No leading spaces on a wrapped line.
+        return;
+    }
+    if is_space(&cell) {
+        *space = Some(cur.len());
+    }
+    *cur_width += cell.width;
+    cur.push(cell);
+}
+
 /// Word-wrap one hard line of `content` to `width` columns, the first line after `first` and the
 /// rest after `rest`, handing each line to `emit` until it returns false. Unwrapped content (code)
 /// is cut with `…` instead, keeping its whitespace.
@@ -1084,22 +1139,6 @@ fn wrap(
     }
     let first = fit_prefix(first, width);
     let rest = fit_prefix(rest, width);
-
-    struct Cell<'c> {
-        g: &'c str,
-        style: Style,
-        width: usize,
-    }
-    let is_space = |c: &Cell<'_>| c.g.chars().all(char::is_whitespace);
-    let line_of = |prefix: &[Span<'static>], cells: &[Cell<'_>]| {
-        let mut spans = prefix.to_vec();
-        let mut body = Vec::new();
-        for c in cells {
-            push_merged(&mut body, c.g, c.style);
-        }
-        spans.extend(body);
-        Line::from(spans)
-    };
 
     let mut prefix = first.as_slice();
     let mut on_first = true;
@@ -1119,15 +1158,7 @@ fn wrap(
     });
     for cell in cells {
         if cur_width + cell.width <= avail {
-            if cur.is_empty() && wrapped && is_space(&cell) && !on_first {
-                // No leading spaces on a wrapped line.
-                continue;
-            }
-            if is_space(&cell) {
-                space = Some(cur.len());
-            }
-            cur_width += cell.width;
-            cur.push(cell);
+            push_cell(&mut cur, &mut cur_width, &mut space, cell, wrapped && !on_first);
             continue;
         }
 
@@ -1140,13 +1171,8 @@ fn wrap(
         }
 
         // Break at the last space if there is one, else mid-word.
-        let carry = match space {
-            Some(at) if !is_space(&cell) => cur.split_off(at + 1),
-            _ => Vec::new(),
-        };
-        while cur.last().is_some_and(is_space) {
-            cur.pop();
-        }
+        let carry = carry_word(&mut cur, space, &cell);
+        trim_spaces(&mut cur);
         // A line of nothing but the spaces it broke at isn't worth showing.
         if !cur.is_empty() {
             if !emit(line_of(prefix, &cur)) {
@@ -1163,28 +1189,23 @@ fn wrap(
         if is_space(&cell) {
             continue;
         }
-        if cur_width + cell.width > avail {
-            // A word as wide as the line: break it here.
-            if !cur.is_empty() {
-                if !emit(line_of(prefix, &cur)) {
-                    return;
-                }
-                emitted = true;
-                cur.clear();
-                cur_width = 0;
+        if cur_width + cell.width > avail && !cur.is_empty() {
+            // The carried word already fills a line. Start the next one with this cell.
+            if !emit(line_of(prefix, &cur)) {
+                return;
             }
-            if cell.width > avail {
-                // Wider than a whole line (a wide char in one column): drop it.
-                continue;
-            }
+            emitted = true;
+            cur.clear();
+            cur_width = 0;
+        }
+        if cell.width > avail {
+            continue;
         }
         cur_width += cell.width;
         cur.push(cell);
     }
     if wrapped {
-        while cur.last().is_some_and(is_space) {
-            cur.pop();
-        }
+        trim_spaces(&mut cur);
     }
     // An empty line only when it's the whole of an (intentionally) empty hard line, not one whose
     // every glyph was dropped for being wider than a line.

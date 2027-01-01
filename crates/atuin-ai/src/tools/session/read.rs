@@ -367,38 +367,7 @@ impl AtuinThreadsReadToolCall {
         Ok(self.render(&session, &messages, complete, &filter, &TimeZone::system()))
     }
 
-    /// Render a page of `messages`: the whole transcript when `complete`, otherwise at least
-    /// everything up to the page and one message with content past it.
-    fn render(
-        &self,
-        s: &Session,
-        messages: &[Message],
-        complete: bool,
-        filter: &Filter,
-        tz: &TimeZone,
-    ) -> String {
-        let total = messages.len();
-        let limit = self.limit.get() as usize;
-        let full = self.limit.get() == 1;
-        // Decided once per message: a query searches each one's whole text.
-        let kept: Vec<bool> = messages.iter().map(|m| filter.keeps(m)).collect();
-        // Out-of-range starts (either sign) clamp to the ends of the transcript. A negative start
-        // counts back over messages with something to read (that the filter keeps): sessions
-        // often end in metadata-only rows (Codex), and `-1` landing on one would show an empty
-        // page.
-        let magnitude = usize::try_from(self.start.unsigned_abs()).unwrap_or(usize::MAX);
-        let start = if self.start < 0 {
-            messages
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(i, _)| kept[*i])
-                .nth(magnitude.saturating_sub(1))
-                .map_or(0, |(i, _)| i)
-        } else {
-            magnitude.min(total)
-        };
-
+    fn session_header(s: &Session, tz: &TimeZone) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "session  {} [{}]", s.handle.session, harness_name(s.handle.harness));
         let _ = writeln!(out, "atuin id {}", s.atuin_id);
@@ -428,6 +397,69 @@ impl AtuinThreadsReadToolCall {
             timestamp(s.updated_at, tz),
         );
         let _ = writeln!(out);
+        out
+    }
+
+    fn write_message(
+        &self,
+        out: &mut String,
+        index: usize,
+        message: &Message,
+        filter: &Filter,
+        tz: &TimeZone,
+    ) -> usize {
+        let full = self.limit.get() == 1;
+        if let Some((role, body)) = render_message(message, full) {
+            let body = if full {
+                self.window(&body)
+            } else {
+                body
+            };
+            // `HH:MM` only: the header carries the date and sessions rarely cross midnight.
+            let time = tz.to_datetime(message.timestamp);
+            let time = format!(" {:02}:{:02}", time.hour(), time.minute());
+            let _ = writeln!(out, "#{index} {role}{time}");
+            out.push_str(&body);
+            if !full && let Some(snippet) = filter.snippet(message, &body) {
+                out.push_str(&snippet);
+            }
+            return 1;
+        }
+        0
+    }
+
+    /// Render a page of `messages`: the whole transcript when `complete`, otherwise at least
+    /// everything up to the page and one message with content past it.
+    fn render(
+        &self,
+        s: &Session,
+        messages: &[Message],
+        complete: bool,
+        filter: &Filter,
+        tz: &TimeZone,
+    ) -> String {
+        let total = messages.len();
+        let limit = self.limit.get() as usize;
+        // Decided once per message: a query searches each one's whole text.
+        let kept: Vec<bool> = messages.iter().map(|m| filter.keeps(m)).collect();
+        // Out-of-range starts (either sign) clamp to the ends of the transcript. A negative start
+        // counts back over messages with something to read (that the filter keeps): sessions
+        // often end in metadata-only rows (Codex), and `-1` landing on one would show an empty
+        // page.
+        let magnitude = usize::try_from(self.start.unsigned_abs()).unwrap_or(usize::MAX);
+        let start = if self.start < 0 {
+            messages
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(i, _)| kept[*i])
+                .nth(magnitude.saturating_sub(1))
+                .map_or(0, |(i, _)| i)
+        } else {
+            magnitude.min(total)
+        };
+
+        let mut out = Self::session_header(s, tz);
 
         // `limit` counts messages with something to read, so a stretch of structural rows (a
         // session's opening attachments, say) cannot fill a page with nothing.
@@ -454,22 +486,7 @@ impl AtuinThreadsReadToolCall {
                 continue;
             }
             shown += tools.flush(&mut out);
-            if let Some((role, body)) = render_message(message, full) {
-                let body = if full {
-                    self.window(&body)
-                } else {
-                    body
-                };
-                // `HH:MM` only: the header carries the date and sessions rarely cross midnight.
-                let time = tz.to_datetime(message.timestamp);
-                let time = format!(" {:02}:{:02}", time.hour(), time.minute());
-                let _ = writeln!(out, "#{index} {role}{time}");
-                out.push_str(&body);
-                if !full && let Some(snippet) = filter.snippet(message, &body) {
-                    out.push_str(&snippet);
-                }
-                shown += 1;
-            }
+            shown += self.write_message(&mut out, index, message, filter, tz);
             // Stop at a message boundary once the page is big enough, whatever `limit` said:
             // the caller pages on with `start`, and a small-context model is not flooded.
             if out.len() >= PAGE_CHARS {

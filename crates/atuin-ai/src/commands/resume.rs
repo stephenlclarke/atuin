@@ -417,14 +417,18 @@ async fn has_anything_to_resume_with(settings: &Settings, probe: &dyn RebuildPro
     }
 }
 
-pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
-    startup("started");
+fn apply_resume_options(cmd: &Cmd, settings: &mut Settings) {
     if let Some(mode) = cmd.filter_mode {
         settings.threads.filter_mode = Some(mode);
     }
     if let Some(mode) = cmd.keymap_mode {
         settings.keymap_mode = mode;
     }
+}
+
+pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
+    startup("started");
+    apply_resume_options(&cmd, &mut settings);
     let settings = Arc::new(settings);
     let output = cmd.output();
     let query = cmd.query();

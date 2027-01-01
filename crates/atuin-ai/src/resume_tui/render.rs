@@ -487,34 +487,97 @@ impl SessionList<'_> {
     }
 }
 
-impl StatefulWidget for SessionList<'_> {
-    type State = ListState;
+struct DayHeader {
+    sticky: Option<(usize, Option<usize>)>,
+    blank: Option<usize>,
+}
 
-    fn render(mut self, area: Rect, buf: &mut Buffer, state: &mut ListState) {
-        let list_area = self.block.take().map_or(area, |b| {
-            let inner = b.inner(area);
-            b.render(area, buf);
-            inner
-        });
-        let height = usize::from(list_area.height);
-        state.chooser_drawn = false;
-        if list_area.width < 1 || list_area.height < 1 || self.rows.is_empty() {
-            state.max_entries = (height / self.shape.height()).max(1);
-            state.lines = 0;
-            return;
+impl SessionList<'_> {
+    fn paint_line(
+        &self,
+        line: &ListLine,
+        list_area: Rect,
+        y: u16,
+        buf: &mut Buffer,
+        state: &mut ListState,
+    ) {
+        let now = self.now;
+        let tz = &self.tz;
+        let (ListLine::Heading(row)
+        | ListLine::Title(row)
+        | ListLine::Place(row)
+        | ListLine::Choice(row, _)
+        | ListLine::Edge(row, _)) = *line;
+        let selected = row == state.selected && !matches!(line, ListLine::Heading(_));
+        // The row the chooser is open under, in a border: that says it's the one chosen.
+        let boxed = selected && self.chooser.is_some();
+        let border = style(self.theme, Meaning::Base);
+        let mut w = RowWriter {
+            buf: &mut *buf,
+            x: list_area.left(),
+            right: list_area.right(),
+            y,
+            // Another host's session looks like any other: it resumes by being restored
+            // from sync, behind the scenes.
+            row_modifier: if self.alternate_highlight && selected {
+                Modifier::REVERSED
+            } else {
+                Modifier::empty()
+            },
+        };
+        if boxed {
+            // Inside the border, with a space before its right edge.
+            w.right = list_area.right().saturating_sub(2);
+            w.row_modifier = Modifier::empty();
         }
-        state.selected = state.selected.min(self.rows.len() - 1);
-        let (now, tz) = (self.now, self.tz.clone());
-        let chooser = self.chooser.map(|(c, _)| (state.selected, c.len()));
-        let (lines, starts) = list_lines(self.rows, self.shape, self.inverted, chooser, |r| {
-            clock::list_day(now, r.updated_at, &tz)
-        });
+        match line {
+            ListLine::Edge(_, top) => {
+                w.right = list_area.right();
+                let (l, r) = if *top {
+                    ("╭", "╮")
+                } else {
+                    ("╰", "╯")
+                };
+                let across = usize::from(list_area.width.saturating_sub(2));
+                w.put(&format!("{l}{}{r}", symbols::line::HORIZONTAL.repeat(across)), border);
+            }
+            ListLine::Heading(_) => {
+                let day = clock::list_day(now, self.rows[row].updated_at, tz);
+                self.render_heading(&mut w, &clock::day_heading(now, day, tz));
+            }
+            ListLine::Title(_) => {
+                state.max_entries += 1;
+                self.render_row(&mut w, &self.rows[row], selected, boxed);
+            }
+            ListLine::Place(_) => self.render_place(&mut w, &self.rows[row]),
+            ListLine::Choice(_, k) => {
+                state.chooser_drawn = true;
+                // Under the title, and clear of the selection's highlight.
+                w.row_modifier = Modifier::empty();
+                w.pad_to(w.x + self.shape.title_x());
+                if let Some(line) = self.chooser.and_then(|(c, _)| c.get(*k)) {
+                    w.put_spans(&line.spans);
+                }
+            }
+        }
+        if boxed && !matches!(line, ListLine::Edge(..)) {
+            let right = list_area.right().saturating_sub(1);
+            buf[(list_area.left(), y)].set_symbol("│").set_style(border);
+            buf[(right, y)].set_symbol("│").set_style(border);
+        }
+    }
 
+    fn selection_bounds(
+        &self,
+        lines: &[ListLine],
+        start: usize,
+        selected: usize,
+        height: usize,
+    ) -> (usize, usize) {
         // The selected row (the chooser and its border included), with its own day's heading when
         // that is beside it: over it on screen, so before it from the input when inverted, after
         // it otherwise.
-        let start = starts[state.selected];
-        let end = start + self.shape.height() + chooser.map_or(0, |(_, n)| n + 2);
+        let end = start + self.shape.height() + self.chooser.map_or(0, |(c, _)| c.len() + 2);
         let heading = |at: Option<&ListLine>| matches!(at, Some(ListLine::Heading(_)));
         let (mut lo, mut hi) = if self.inverted {
             (start - usize::from(start > 0 && heading(lines.get(start - 1))), end)
@@ -528,37 +591,28 @@ impl StatefulWidget for SessionList<'_> {
         }
         if hi - lo > height {
             let focus = match self.chooser {
-                Some((_, k)) => ListLine::Choice(state.selected, k),
-                None => ListLine::Title(state.selected),
+                Some((_, k)) => ListLine::Choice(selected, k),
+                None => ListLine::Title(selected),
             };
             if let Some(at) = lines.iter().position(|l| *l == focus) {
                 (lo, hi) = (at, at + 1);
             }
         }
+        (lo, hi)
+    }
+
+    fn scroll_window(
+        &self,
+        lines: &[ListLine],
+        state: &mut ListState,
+        height: usize,
+        lo: usize,
+        hi: usize,
+    ) -> DayHeader {
+        let heading = |at: Option<&ListLine>| matches!(at, Some(ListLine::Heading(_)));
         let total = lines.len();
-        // The chooser opening (or closing) under the selected row keeps its title where it was:
-        // the box grows away from it, down the screen, unless it has to come up to fit.
-        let title =
-            |lines: &[ListLine]| lines.iter().position(|l| *l == ListLine::Title(state.selected));
-        match (chooser.is_some(), state.chooser_shift) {
-            (true, None) => {
-                let (plain, _) = list_lines(self.rows, self.shape, self.inverted, None, |r| {
-                    clock::list_day(now, r.updated_at, &tz)
-                });
-                let shift = title(&lines)
-                    .zip(title(&plain))
-                    .map_or(0, |(open, closed)| open.saturating_sub(closed));
-                state.offset += shift;
-                state.chooser_shift = Some(shift);
-            }
-            (false, Some(shift)) => {
-                state.offset = state.offset.saturating_sub(shift);
-                state.chooser_shift = None;
-            }
-            _ => {}
-        }
         let mut offset =
-            SessionList::scroll_to(state.offset, lo, hi, height, total, chooser.is_some());
+            SessionList::scroll_to(state.offset, lo, hi, height, total, self.chooser.is_some());
 
         // Scrolled, the day of the sessions at the top stays in sight, on the top line. That line
         // has to be a row's second line (its title out of sight above), so a title there takes
@@ -594,7 +648,7 @@ impl StatefulWidget for SessionList<'_> {
                     offset.checked_sub(1)
                 };
                 // Not with the chooser open, whose row's title stays where it was.
-                match shifted.filter(|o| chooser.is_none() && fits(*o)) {
+                match shifted.filter(|o| self.chooser.is_none() && fits(*o)) {
                     Some(shifted) => offset = shifted,
                     // Not when the next day's heading follows its second line: the heading would
                     // name a day with nothing showing under it.
@@ -619,6 +673,57 @@ impl StatefulWidget for SessionList<'_> {
         }
         state.offset = offset;
         state.lines = total;
+        DayHeader { sticky, blank }
+    }
+}
+
+impl StatefulWidget for SessionList<'_> {
+    type State = ListState;
+
+    fn render(mut self, area: Rect, buf: &mut Buffer, state: &mut ListState) {
+        let list_area = self.block.take().map_or(area, |b| {
+            let inner = b.inner(area);
+            b.render(area, buf);
+            inner
+        });
+        let height = usize::from(list_area.height);
+        state.chooser_drawn = false;
+        if list_area.width < 1 || list_area.height < 1 || self.rows.is_empty() {
+            state.max_entries = (height / self.shape.height()).max(1);
+            state.lines = 0;
+            return;
+        }
+        state.selected = state.selected.min(self.rows.len() - 1);
+        let (now, tz) = (self.now, self.tz.clone());
+        let chooser = self.chooser.map(|(c, _)| (state.selected, c.len()));
+        let (lines, starts) = list_lines(self.rows, self.shape, self.inverted, chooser, |r| {
+            clock::list_day(now, r.updated_at, &tz)
+        });
+
+        let (lo, hi) =
+            self.selection_bounds(&lines, starts[state.selected], state.selected, height);
+        // The chooser opening (or closing) under the selected row keeps its title where it was:
+        // the box grows away from it, down the screen, unless it has to come up to fit.
+        let title =
+            |lines: &[ListLine]| lines.iter().position(|l| *l == ListLine::Title(state.selected));
+        match (chooser.is_some(), state.chooser_shift) {
+            (true, None) => {
+                let (plain, _) = list_lines(self.rows, self.shape, self.inverted, None, |r| {
+                    clock::list_day(now, r.updated_at, &tz)
+                });
+                let shift = title(&lines)
+                    .zip(title(&plain))
+                    .map_or(0, |(open, closed)| open.saturating_sub(closed));
+                state.offset += shift;
+                state.chooser_shift = Some(shift);
+            }
+            (false, Some(shift)) => {
+                state.offset = state.offset.saturating_sub(shift);
+                state.chooser_shift = None;
+            }
+            _ => {}
+        }
+        let DayHeader { sticky, blank } = self.scroll_window(&lines, state, height, lo, hi);
 
         state.max_entries = 0;
         state.chooser_drawn = false;
@@ -648,68 +753,7 @@ impl StatefulWidget for SessionList<'_> {
                 }
                 continue;
             }
-            let (ListLine::Heading(row)
-            | ListLine::Title(row)
-            | ListLine::Place(row)
-            | ListLine::Choice(row, _)
-            | ListLine::Edge(row, _)) = *line;
-            let selected = row == state.selected && !matches!(line, ListLine::Heading(_));
-            // The row the chooser is open under, in a border: that says it's the one chosen.
-            let boxed = selected && self.chooser.is_some();
-            let border = style(self.theme, Meaning::Base);
-            let mut w = RowWriter {
-                buf: &mut *buf,
-                x: list_area.left(),
-                right: list_area.right(),
-                y,
-                // Another host's session looks like any other: it resumes by being restored
-                // from sync, behind the scenes.
-                row_modifier: if self.alternate_highlight && selected {
-                    Modifier::REVERSED
-                } else {
-                    Modifier::empty()
-                },
-            };
-            if boxed {
-                // Inside the border, with a space before its right edge.
-                w.right = list_area.right().saturating_sub(2);
-                w.row_modifier = Modifier::empty();
-            }
-            match line {
-                ListLine::Edge(_, top) => {
-                    w.right = list_area.right();
-                    let (l, r) = if *top {
-                        ("╭", "╮")
-                    } else {
-                        ("╰", "╯")
-                    };
-                    let across = usize::from(list_area.width.saturating_sub(2));
-                    w.put(&format!("{l}{}{r}", symbols::line::HORIZONTAL.repeat(across)), border);
-                }
-                ListLine::Heading(_) => {
-                    let day = clock::list_day(now, self.rows[row].updated_at, &tz);
-                    self.render_heading(&mut w, &clock::day_heading(now, day, &tz));
-                }
-                ListLine::Title(_) => {
-                    state.max_entries += 1;
-                    self.render_row(&mut w, &self.rows[row], selected, boxed);
-                }
-                ListLine::Place(_) => self.render_place(&mut w, &self.rows[row]),
-                ListLine::Choice(_, k) => {
-                    state.chooser_drawn = true;
-                    // Under the title, and clear of the selection's highlight.
-                    w.row_modifier = Modifier::empty();
-                    w.pad_to(w.x + self.shape.title_x());
-                    if let Some(line) = self.chooser.and_then(|(c, _)| c.get(*k)) {
-                        w.put_spans(&line.spans);
-                    }
-                }
-            }
-            if boxed && !matches!(line, ListLine::Edge(..)) {
-                let right = list_area.right().saturating_sub(1);
-                buf[(list_area.left(), y)].set_symbol("│").set_style(border);
-                buf[(right, y)].set_symbol("│").set_style(border);
-            }
+            self.paint_line(line, list_area, y, buf, state);
         }
 
         // A page is the rows that showed.
@@ -1267,6 +1311,160 @@ impl State {
         }
     }
 
+    fn draw_strip(
+        &mut self,
+        f: &mut Frame,
+        preview_chunk: Rect,
+        compactness: Compactness,
+        split: bool,
+        theme: &Theme,
+    ) {
+        let border_size = u16::from(compactness == Compactness::Full);
+        // The text, and a column for the scrollbar: the right border, or one kept for it.
+        let strip = Rect {
+            x: preview_chunk.x + border_size,
+            y: preview_chunk.y + border_size,
+            width: preview_chunk.width.saturating_sub(2 * border_size + 1 - border_size),
+            height: preview_chunk.height.saturating_sub(2 * border_size),
+        };
+        // Beside the pane (or with no room), the strip is only the box's bottom border.
+        let (lines, scrolled) = if split || strip.height == 0 {
+            (Vec::new(), None)
+        } else {
+            self.strip_lines(usize::from(strip.width), usize::from(strip.height), theme)
+        };
+        let preview = match compactness {
+            Compactness::Full => Paragraph::new(Text::from(lines)).block(
+                Block::default()
+                    .borders(Borders::BOTTOM | Borders::LEFT | Borders::RIGHT)
+                    .border_type(BorderType::Rounded)
+                    .title(format!(
+                        "{:─>width$}",
+                        "",
+                        width = usize::from(preview_chunk.width).saturating_sub(2)
+                    )),
+            ),
+            _ => Paragraph::new(Text::from(lines)).style(style(theme, Meaning::Annotation)),
+        };
+        f.render_widget(preview, preview_chunk);
+        if let Some((session, top, body)) = scrolled {
+            let top = u16::try_from(top).unwrap_or(0);
+            let height = strip.height.saturating_sub(top);
+            let track = Rect {
+                x: preview_chunk.right().saturating_sub(1),
+                y: strip.y + top,
+                width: 1,
+                height,
+            };
+            draw_scrollbar(f, track, &body, usize::from(height), theme);
+            let areas = (preview_chunk, strip);
+            self.drawn(Pane::Strip, session, areas, usize::from(height), &body);
+        }
+    }
+
+    fn join_divider(
+        f: &mut Frame,
+        divider: Option<Rect>,
+        compactness: Compactness,
+        list_chunk: Rect,
+    ) {
+        let area = f.area();
+        // Join the divider to the box's top and bottom borders.
+        if let Some(divider) = divider
+            && compactness == Compactness::Full
+        {
+            // (On a terminal too short for the box, there may be no border to join.)
+            let buf = f.buffer_mut();
+            if let Some(top) = buf.cell_mut((divider.x, list_chunk.y)) {
+                let border = top.style();
+                top.set_symbol("┬").set_style(border);
+                let below = list_chunk.bottom();
+                if below < area.bottom()
+                    && let Some(bottom) = buf.cell_mut((divider.x, below))
+                {
+                    bottom.set_symbol("┴").set_style(border);
+                }
+            }
+        }
+    }
+
+    fn preview_height_for_layout(
+        &mut self,
+        settings: &Settings,
+        area: Rect,
+        compactness: Compactness,
+        split: bool,
+        theme: &Theme,
+    ) -> u16 {
+        let border_size = u16::from(compactness == Compactness::Full);
+        if split {
+            border_size
+        } else {
+            // Less a column for the scrollbar, without a border to draw it on.
+            let width = area.width.saturating_sub(2 + 2 * border_size + 1 - border_size);
+            let height =
+                self.calc_preview_height(settings, compactness, border_size, width.into(), theme);
+            // An automatic height only grows: were it to follow each session's text (or shrink
+            // while one is read), the list would jump as the selection moves.
+            if settings.show_preview
+                && self.tab_index == 0
+                && settings.preview.strategy == PreviewStrategy::Auto
+            {
+                self.strip_height = self.strip_height.max(height);
+                self.strip_height
+            } else {
+                height
+            }
+        }
+    }
+
+    fn draw_list_scrollbar(
+        &self,
+        f: &mut Frame,
+        list_area: Rect,
+        list_right: u16,
+        divider: Option<Rect>,
+        StyleState {
+            invert,
+            compactness,
+            ..
+        }: StyleState,
+        theme: &Theme,
+    ) {
+        // A scrollbar on the right border (or the divider) once the list overflows.
+        let visible = usize::from(list_area.height);
+        let track = divider.unwrap_or(Rect {
+            x: list_right.saturating_sub(1),
+            y: list_area.y,
+            width: 1,
+            height: list_area.height,
+        });
+        if let Some(divider) = divider {
+            let line = style(theme, Meaning::Annotation);
+            for y in divider.top()..divider.bottom() {
+                f.buffer_mut()[(divider.x, y)].set_symbol("│").set_style(line);
+            }
+        }
+        let lines = self.list.lines;
+        if lines > visible && (divider.is_some() || compactness == Compactness::Full) {
+            let top = if invert {
+                self.list.offset
+            } else {
+                lines.saturating_sub(self.list.offset + visible)
+            };
+            let mut state = ScrollbarState::new(lines.saturating_sub(visible))
+                .position(top)
+                .viewport_content_length(visible);
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .style(style(theme, Meaning::Annotation));
+            f.render_stateful_widget(bar, track, &mut state);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn draw_main(&mut self, f: &mut Frame, settings: &Settings, theme: &Theme) {
         let area = f.area();
@@ -1286,25 +1484,8 @@ impl State {
             && area.width >= SPLIT_MIN_WIDTH;
         // Transcripts are only read while something shows them.
         self.reader_visible = split || self.tab_index == 1;
-        let preview_height = if split {
-            border_size
-        } else {
-            // Less a column for the scrollbar, without a border to draw it on.
-            let width = area.width.saturating_sub(2 + 2 * border_size + 1 - border_size);
-            let height =
-                self.calc_preview_height(settings, compactness, border_size, width.into(), theme);
-            // An automatic height only grows: were it to follow each session's text (or shrink
-            // while one is read), the list would jump as the selection moves.
-            if settings.show_preview
-                && self.tab_index == 0
-                && settings.preview.strategy == PreviewStrategy::Auto
-            {
-                self.strip_height = self.strip_height.max(height);
-                self.strip_height
-            } else {
-                height
-            }
-        };
+        let preview_height =
+            self.preview_height_for_layout(settings, area, compactness, split, theme);
 
         let show_help = settings.show_help && (compactness == Compactness::Full || area.height > 1);
         // No tab row: the header names Inspect while it shows, and lists ctrl-o.
@@ -1490,39 +1671,7 @@ impl State {
             f.render_widget(self.no_results(theme), middle);
         }
 
-        // A scrollbar on the right border (or the divider) once the list overflows.
-        let visible = usize::from(list_area.height);
-        let track = divider.unwrap_or(Rect {
-            x: list_chunk.right().saturating_sub(1),
-            y: list_area.y,
-            width: 1,
-            height: list_area.height,
-        });
-        if let Some(divider) = divider {
-            let line = style(theme, Meaning::Annotation);
-            for y in divider.top()..divider.bottom() {
-                f.buffer_mut()[(divider.x, y)].set_symbol("│").set_style(line);
-            }
-        }
-        let lines = self.list.lines;
-        if lines > visible && (divider.is_some() || compactness == Compactness::Full) {
-            let top = if invert {
-                self.list.offset
-            } else {
-                lines.saturating_sub(self.list.offset + visible)
-            };
-            let mut state = ScrollbarState::new(lines.saturating_sub(visible))
-                .position(top)
-                .viewport_content_length(visible);
-            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .thumb_symbol("┃")
-                .style(style(theme, Meaning::Annotation));
-            f.render_stateful_widget(bar, track, &mut state);
-        }
-
+        self.draw_list_scrollbar(f, list_area, list_chunk.right(), divider, st, theme);
         if let Some(pane) = pane {
             self.draw_side(f, pane, &settings.timezone.time_zone(), theme);
         }
@@ -1536,64 +1685,9 @@ impl State {
         let (input, cut) = self.build_input(st, prefix_width, theme);
         f.render_widget(input, input_chunk);
 
-        // The text, and a column for the scrollbar: the right border, or one kept for it.
-        let strip = Rect {
-            x: preview_chunk.x + border_size,
-            y: preview_chunk.y + border_size,
-            width: preview_chunk.width.saturating_sub(2 * border_size + 1 - border_size),
-            height: preview_chunk.height.saturating_sub(2 * border_size),
-        };
-        // Beside the pane (or with no room), the strip is only the box's bottom border.
-        let (lines, scrolled) = if split || strip.height == 0 {
-            (Vec::new(), None)
-        } else {
-            self.strip_lines(usize::from(strip.width), usize::from(strip.height), theme)
-        };
-        let preview = match compactness {
-            Compactness::Full => Paragraph::new(Text::from(lines)).block(
-                Block::default()
-                    .borders(Borders::BOTTOM | Borders::LEFT | Borders::RIGHT)
-                    .border_type(BorderType::Rounded)
-                    .title(format!(
-                        "{:─>width$}",
-                        "",
-                        width = usize::from(preview_chunk.width).saturating_sub(2)
-                    )),
-            ),
-            _ => Paragraph::new(Text::from(lines)).style(style(theme, Meaning::Annotation)),
-        };
-        f.render_widget(preview, preview_chunk);
-        if let Some((session, top, body)) = scrolled {
-            let top = u16::try_from(top).unwrap_or(0);
-            let height = strip.height.saturating_sub(top);
-            let track = Rect {
-                x: preview_chunk.right().saturating_sub(1),
-                y: strip.y + top,
-                width: 1,
-                height,
-            };
-            draw_scrollbar(f, track, &body, usize::from(height), theme);
-            let areas = (preview_chunk, strip);
-            self.drawn(Pane::Strip, session, areas, usize::from(height), &body);
-        }
+        self.draw_strip(f, preview_chunk, compactness, split, theme);
 
-        // Join the divider to the box's top and bottom borders.
-        if let Some(divider) = divider
-            && compactness == Compactness::Full
-        {
-            // (On a terminal too short for the box, there may be no border to join.)
-            let buf = f.buffer_mut();
-            if let Some(top) = buf.cell_mut((divider.x, list_chunk.y)) {
-                let border = top.style();
-                top.set_symbol("┬").set_style(border);
-                let below = list_chunk.bottom();
-                if below < area.bottom()
-                    && let Some(bottom) = buf.cell_mut((divider.x, below))
-                {
-                    bottom.set_symbol("┴").set_style(border);
-                }
-            }
-        }
+        Self::join_divider(f, divider, compactness, list_chunk);
 
         let before_cursor = usize::from(prefix_width) + self.input.substring().width();
         let before_cursor = cut.map_or(before_cursor, |cut| before_cursor.min(cut));
