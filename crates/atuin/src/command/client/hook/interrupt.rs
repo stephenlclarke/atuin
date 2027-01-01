@@ -248,19 +248,15 @@ pub fn extract_tool_error(
         return Some(explicit.trim().to_owned());
     }
 
-    if let Some(resp) = payload.get("tool_response").and_then(Value::as_object) {
+    if let Some(resp) = payload.get("tool_response").filter(|value| value.is_object()) {
         let exit_code =
             resp.get("exit_code").or_else(|| resp.get("exitCode")).and_then(Value::as_i64);
         if let Some(code) = exit_code
             && code != 0
         {
-            let msg = resp
-                .get("stderr")
-                .or_else(|| resp.get("error"))
-                .or_else(|| resp.get("output"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let msg = ["stderr", "error", "output"]
+                .into_iter()
+                .find_map(|key| non_empty_str(resp, key))
                 .map_or_else(|| format!("Exit code {code}"), str::to_owned);
             return Some(msg);
         }
@@ -271,21 +267,14 @@ pub fn extract_tool_error(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if is_err {
-            if let Some(s) = resp
-                .get("error")
-                .or_else(|| resp.get("text"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if let Some(s) = ["error", "text"].into_iter().find_map(|key| non_empty_str(resp, key))
             {
                 return Some(s.to_owned());
             }
             return Some("Tool call returned an error.".to_owned());
         }
 
-        if let Some(s) =
-            resp.get("error").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-        {
+        if let Some(s) = non_empty_str(resp, "error") {
             return Some(s.to_owned());
         }
     }
@@ -982,5 +971,73 @@ mod tests {
                 "reason": "[ATUIN INTERRUPT] first\n\n[ATUIN INTERRUPT] second"
             })
         );
+    }
+
+    #[rstest]
+    #[case::exit(json!({"exit_code":2, "stderr":" command failed "}),Some("command failed"))]
+    #[case::blank(json!({"exitCode":2, "stderr":" ", "output":"useful output"}),Some("useful output"))]
+    #[case::null(json!({"exit_code":3,"stderr":null,"error":"permission denied"}),Some("permission denied"))]
+    #[case::number(json!({"exit_code":7}),Some("Exit code 7"))]
+    #[case::flag(json!({"is_error":true,"error":"","text":"not found"}),Some("not found"))]
+    #[case::default(json!({"isError":true}),Some("Tool call returned an error."))]
+    #[case::explicit(json!({"error":" unresolved "}),Some("unresolved"))]
+    #[case::success(json!({"exit_code":0,"output":"done"}),None)]
+    fn tool_failure_keeps_the_first_useful_message(
+        #[case] response: Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let payload = json!({"tool_response":response});
+        assert_eq!(
+            extract_tool_error(InterruptHarness::ClaudeCode, "Bash", &payload).as_deref(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::string("apply_patch",json!("*** Add File: new"),Some("new"))]
+    #[case::object("apply_patch",json!({"command":"apply_patch","diff":"*** Update File: old\n*** Move to: new"}),Some("old"))]
+    #[case::missing("apply_patch",json!({"diff":""}),None)]
+    #[case::blank("shell",json!(" "),None)]
+    #[case::command("shell",json!({"command":"","cmd":" ls "}),Some("ls"))]
+    #[case::empty("write",json!({"path":" "}),None)]
+    fn tool_target(#[case] name: &str, #[case] input: Value, #[case] expected: Option<&str>) {
+        assert_eq!(extract_tool_target(name, Some(&input)).as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::codex(InterruptHarness::Codex,json!({"hook_event_name":"PostToolUseFailure","tool_name":"apply_patch","tool_input":{"patch":"*** Update File: lib.rs"},"error":"failed"}))]
+    #[case::claude(InterruptHarness::ClaudeCode,json!({"hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{"file_path":" lib.rs "},"tool_response":{"isError":true,"text":"failed"}}))]
+    #[case::antigravity(InterruptHarness::Antigravity,json!({"hookEventName":"PostToolUse","workspacePaths":["/repo"],"toolCall":{"name":"write_to_file","args":{"TargetFile":"lib.rs"}},"error":"failed"}))]
+    fn edits_and_errors_are_separate_events(
+        #[case] harness: InterruptHarness,
+        #[case] payload: Value,
+    ) {
+        let plan = plan_hook(harness, &payload, true);
+        let [edit, error] = plan.events.as_slice() else {
+            panic!("unexpected events: {:?}", plan.events)
+        };
+        assert_eq!(edit.file_path.as_deref(), Some("lib.rs"));
+        assert_eq!(error.target.as_deref(), Some("lib.rs"));
+        assert_eq!(error.error.as_deref(), Some("failed"));
+        assert_eq!(error.session_id, edit.session_id);
+        if harness == InterruptHarness::Antigravity {
+            assert_eq!(edit.cwd.as_deref(), Some("/repo"));
+        }
+    }
+
+    #[rstest]
+    fn antigravity_sends_only_the_initial_prompt() {
+        let plan = |num| {
+            plan_hook(
+                InterruptHarness::Antigravity,
+                &json!({"hookEventName":"PreInvocation","conversationId":"abc","invocationNum":num,"lastUserInput":" hello "}),
+                true,
+            )
+        };
+        let first = plan(0);
+        assert!(first.allow_autostart);
+        assert_eq!(first.events[0].text.as_deref(), Some("hello"));
+        assert_eq!(first.events[0].conversation_id.as_deref(), Some("abc"));
+        assert!(plan(1).events.is_empty());
     }
 }
