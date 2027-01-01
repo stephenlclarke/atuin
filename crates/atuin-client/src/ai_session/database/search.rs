@@ -21,7 +21,7 @@ use atuin_common::db::sqlite::fts::TextHighlighter;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OpenFlags, Row, Statement, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, Statement, params_from_iter};
 use tracing::warn;
 
 use super::damage::CheckDamage as _;
@@ -216,6 +216,67 @@ struct AnyGroupAcc {
     best_meta_session: Option<(f64, i64)>,
 }
 
+impl AnyGroupAcc {
+    fn raw_score(&self, term_idfs: &[f64]) -> f64 {
+        let mut raw = 0.0;
+        for (ti, &idf) in term_idfs.iter().enumerate() {
+            let title_hit = self.title_terms.contains(&ti);
+            let body_cnt = self.body_hits.get(&ti).copied().unwrap_or(0);
+            let meta_hit = self.meta_terms.contains(&ti);
+            if title_hit {
+                raw += idf * TITLE_MATCH_SCORE;
+            } else if body_cnt > 0 {
+                let c = f64::from(body_cnt);
+                raw += idf * (1.0 + (1.2 * c) / (c + 1.2));
+            } else if meta_hit {
+                raw += idf * 0.5;
+            }
+        }
+        raw
+    }
+
+    fn best_match(&self) -> (Option<i64>, Option<i64>) {
+        match self.best_msg {
+            Some((_, seq, sid)) => (Some(seq), Some(sid)),
+            None => (None, self.best_meta_session.map(|(_, sid)| sid)),
+        }
+    }
+}
+
+/// Message details for a winning session, or a session handle without a message.
+struct MatchDetail {
+    content: String,
+    compressed: Option<Vec<u8>>,
+    index: i64,
+    harness: i64,
+    session_id: String,
+    title: Option<String>,
+}
+
+impl MatchDetail {
+    fn from_message(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            content: row.get(0)?,
+            compressed: row.get(1)?,
+            index: row.get(2)?,
+            harness: row.get(3)?,
+            session_id: row.get(4)?,
+            title: row.get(5)?,
+        })
+    }
+
+    fn without_message(harness: i64, session_id: String, title: Option<String>) -> Self {
+        Self {
+            content: String::new(),
+            compressed: None,
+            index: 0,
+            harness,
+            session_id,
+            title,
+        }
+    }
+}
+
 struct RankedGroup {
     key: GroupKey,
     score: f64,
@@ -293,6 +354,19 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
+    /// Only pending revisions and unverified hits include text to recheck.
+    fn session_still_matches(
+        row: &Row<'_>,
+        terms: &QueryTerms,
+        scope: Scope,
+    ) -> rusqlite::Result<bool> {
+        let Some(meta) = row.get::<_, Option<String>>(4)? else {
+            return Ok(true);
+        };
+        let title: String = row.get(3)?;
+        Ok(matches_session(terms, scope, &title, &meta))
+    }
+
     fn sessions(
         &self,
         terms: &QueryTerms,
@@ -369,11 +443,8 @@ impl Scan<'_> {
             params.extend(bind_values(self.role_binds));
             let mut rows = stmt.query(params_from_iter(params))?;
             while let Some(row) = rows.next()? {
-                if let Some(meta) = row.get::<_, Option<String>>(4)? {
-                    let title: String = row.get(3)?;
-                    if !matches_session(terms, scope, &title, &meta) {
-                        continue;
-                    }
+                if !Self::session_still_matches(row, terms, scope)? {
+                    continue;
                 }
                 on_hit(
                     GroupKey {
@@ -717,33 +788,14 @@ impl AiSessionDatabase {
         Ok(total)
     }
 
-    fn rank_all(
+    fn partial_title_matches(
         scan: &Scan<'_>,
         terms: &QueryTerms,
         is_typed: bool,
-        filter: &SessionFilter,
         limit: u32,
-        now_ms: i64,
-        selective: Option<&[FilteredSession]>,
-    ) -> Result<Vec<RankedGroup>, DbError> {
-        let conn = scan.conn;
-        let roles_clause = scan.roles_clause;
-        let role_binds = scan.role_binds;
-        let mut groups: HashMap<GroupKey, GroupAcc> = HashMap::new();
+        groups: &mut HashMap<GroupKey, GroupAcc>,
+    ) -> Result<HashSet<GroupKey>, DbError> {
         let term_parts = &terms.phrases;
-        let meta_limit = if limit == 0 {
-            None
-        } else {
-            Some((limit as usize * 4).clamp(2_000, META_SCAN_CAP))
-        };
-
-        scan.sessions(terms, Scope::Title, meta_limit, |group, sid| {
-            groups.entry(group).or_default().title_session.get_or_insert(sid);
-        })?;
-        scan.sessions(terms, Scope::Session, meta_limit, |group, sid| {
-            groups.entry(group).or_default().meta_session.get_or_insert(sid);
-        })?;
-
         // Collect per-term session hits for multi-term queries (`term_parts.len() >= 2`) so:
         // 1. Body/meta matches whose session title matches a query term get a partial-title boost.
         // 2. Sessions where some terms appear in `title`/`meta` and the remaining terms appear in
@@ -802,65 +854,110 @@ impl AiSessionDatabase {
                         .collect(),
                     any: false,
                 };
-                let title_by_sid: HashMap<i64, bool> =
-                    candidates.iter().map(|(sid, _, has_t)| (*sid, *has_t)).collect();
-                let small_candidates = candidates.len() <= 32
-                    && Self::count_msg_meta_for_sessions(
-                        conn,
-                        candidates.iter().map(|(sid, _, _)| *sid),
-                        256,
-                    )? <= 256;
-                if small_candidates {
-                    let filtered: Vec<FilteredSession> = candidates
-                        .into_iter()
-                        .map(|(sid, group, _)| FilteredSession { id: sid, group })
-                        .collect();
-                    Self::scan_messages_body_selective(
-                        conn,
-                        &filtered,
-                        &rem_terms,
-                        roles_clause,
-                        role_binds,
-                        |group, seq, sid| {
-                            let acc = groups.entry(group).or_default();
-                            acc.msg_hits = acc.msg_hits.saturating_add(1);
-                            if title_by_sid.get(&sid).copied().unwrap_or(false) {
-                                acc.partial_title = true;
-                            }
-                            if acc.best_msg.is_none_or(|(prev_seq, _)| seq > prev_seq) {
-                                acc.best_msg = Some((seq, sid));
-                            }
-                        },
-                    )?;
-                } else {
-                    // A single newest-first scan serves all sessions missing these terms.
-                    let candidate_groups: HashMap<i64, GroupKey> =
-                        candidates.into_iter().map(|(sid, group, _)| (sid, group)).collect();
-                    let scan_cap = if limit == 0 {
-                        usize::MAX
-                    } else if is_typed {
-                        3_000
-                    } else {
-                        (limit as usize * 20).clamp(2_000, 6_000)
-                    };
-                    let mut scanned = 0;
-                    scan.bodies(&rem_terms, |_, seq, sid| {
-                        if let Some(group) = candidate_groups.get(&sid) {
-                            let acc = groups.entry(group.clone()).or_default();
-                            acc.msg_hits = acc.msg_hits.saturating_add(1);
-                            if title_by_sid.get(&sid).copied().unwrap_or(false) {
-                                acc.partial_title = true;
-                            }
-                            acc.best_msg.get_or_insert((seq, sid));
-                        }
-                        scanned += 1;
-                        scanned < scan_cap
-                    })?;
-                }
+                Self::complete_in_bodies(scan, &rem_terms, candidates, is_typed, limit, groups)?;
             }
         }
+        Ok(partial_title_groups)
+    }
 
-        // 2. Message body matches (the index joined through lightweight `msg_meta`).
+    /// Complete cross-field hits for one set of missing terms. Each candidate
+    /// carries its session id, group and whether the title matched a term.
+    fn complete_in_bodies(
+        scan: &Scan<'_>,
+        rem_terms: &QueryTerms,
+        candidates: Vec<(i64, GroupKey, bool)>,
+        is_typed: bool,
+        limit: u32,
+        groups: &mut HashMap<GroupKey, GroupAcc>,
+    ) -> Result<(), DbError> {
+        let title_by_sid: HashMap<i64, bool> =
+            candidates.iter().map(|(sid, _, has_t)| (*sid, *has_t)).collect();
+        let small_candidates = candidates.len() <= 32
+            && Self::count_msg_meta_for_sessions(
+                scan.conn,
+                candidates.iter().map(|(sid, _, _)| *sid),
+                256,
+            )? <= 256;
+        if small_candidates {
+            let filtered: Vec<FilteredSession> = candidates
+                .into_iter()
+                .map(|(sid, group, _)| FilteredSession { id: sid, group })
+                .collect();
+            Self::scan_messages_body_selective(
+                scan.conn,
+                &filtered,
+                rem_terms,
+                scan.roles_clause,
+                scan.role_binds,
+                |group, seq, sid| {
+                    let acc = groups.entry(group).or_default();
+                    acc.msg_hits = acc.msg_hits.saturating_add(1);
+                    if title_by_sid.get(&sid).copied().unwrap_or(false) {
+                        acc.partial_title = true;
+                    }
+                    if acc.best_msg.is_none_or(|(prev_seq, _)| seq > prev_seq) {
+                        acc.best_msg = Some((seq, sid));
+                    }
+                },
+            )?;
+        } else {
+            // A single newest-first scan serves all sessions missing these terms.
+            let candidate_groups: HashMap<i64, GroupKey> =
+                candidates.into_iter().map(|(sid, group, _)| (sid, group)).collect();
+            let scan_cap = if limit == 0 {
+                usize::MAX
+            } else if is_typed {
+                3_000
+            } else {
+                (limit as usize * 20).clamp(2_000, 6_000)
+            };
+            let mut scanned = 0;
+            scan.bodies(rem_terms, |_, seq, sid| {
+                if let Some(group) = candidate_groups.get(&sid) {
+                    let acc = groups.entry(group.clone()).or_default();
+                    acc.msg_hits = acc.msg_hits.saturating_add(1);
+                    if title_by_sid.get(&sid).copied().unwrap_or(false) {
+                        acc.partial_title = true;
+                    }
+                    acc.best_msg.get_or_insert((seq, sid));
+                }
+                scanned += 1;
+                scanned < scan_cap
+            })?;
+        }
+        Ok(())
+    }
+
+    fn rank_all(
+        scan: &Scan<'_>,
+        terms: &QueryTerms,
+        is_typed: bool,
+        filter: &SessionFilter,
+        limit: u32,
+        now_ms: i64,
+        selective: Option<&[FilteredSession]>,
+    ) -> Result<Vec<RankedGroup>, DbError> {
+        let conn = scan.conn;
+        let roles_clause = scan.roles_clause;
+        let role_binds = scan.role_binds;
+        let mut groups: HashMap<GroupKey, GroupAcc> = HashMap::new();
+        let meta_limit = if limit == 0 {
+            None
+        } else {
+            Some((limit as usize * 4).clamp(2_000, META_SCAN_CAP))
+        };
+
+        scan.sessions(terms, Scope::Title, meta_limit, |group, sid| {
+            groups.entry(group).or_default().title_session.get_or_insert(sid);
+        })?;
+        scan.sessions(terms, Scope::Session, meta_limit, |group, sid| {
+            groups.entry(group).or_default().meta_session.get_or_insert(sid);
+        })?;
+
+        let partial_title_groups =
+            Self::partial_title_matches(scan, terms, is_typed, limit, &mut groups)?;
+
+        // Message body matches (the index joined through lightweight `msg_meta`).
         if let Some(sessions) = selective {
             Self::scan_messages_body_selective(
                 conn,
@@ -915,30 +1012,14 @@ impl AiSessionDatabase {
             }
         }
 
-        // 3. Apply recency decay against each group's activity time.
-        let mut out = Vec::with_capacity(groups.len());
-        for (key, acc) in groups {
-            let raw = acc.raw_score();
-            if raw <= 0.0 {
-                continue;
-            }
-            let Some((recency_ms, sort_updated_at)) =
-                Self::group_timestamps(conn, &key, filter.roots_only)?
-            else {
-                continue;
-            };
-            let age_days = now_ms.saturating_sub(recency_ms).max(0) as f64 / DAY_MILLIS;
-            let score = raw / (1.0 + age_days / RECENCY_DAYS);
-            let (best_msg_seq, matched_session_id) = acc.best_match();
-            out.push(RankedGroup {
-                key,
-                score,
-                sort_updated_at,
-                best_msg_seq,
-                matched_session_id,
-            });
-        }
-        Ok(out)
+        Self::rank_groups(
+            conn,
+            filter.roots_only,
+            now_ms,
+            groups,
+            GroupAcc::raw_score,
+            GroupAcc::best_match,
+        )
     }
 
     /// Rank `SearchTerms::Any` by scanning each term with a bounded reverse-`seq` scan and
@@ -968,17 +1049,13 @@ impl AiSessionDatabase {
         };
         let max_seq_id = max_seq.unwrap_or(0);
 
-        let term_scan_cap = if limit == 0 {
-            usize::MAX
-        } else {
-            ANY_TERM_SCAN_LIMIT.max(limit as usize * 4)
-        };
         let meta_limit = if limit == 0 {
             None
         } else {
             Some(ANY_TERM_SCAN_LIMIT.max(limit as usize * 4))
         };
 
+        let term_scan_cap = meta_limit.unwrap_or(usize::MAX);
         let mut term_idfs = Vec::with_capacity(parts.len());
         let mut groups: HashMap<GroupKey, AnyGroupAcc> = HashMap::new();
 
@@ -1041,36 +1118,40 @@ impl AiSessionDatabase {
             }
         }
 
+        Self::rank_groups(
+            conn,
+            filter.roots_only,
+            now_ms,
+            groups,
+            |acc| acc.raw_score(&term_idfs),
+            AnyGroupAcc::best_match,
+        )
+    }
+
+    /// Both ranking modes use the same recency decay and skip groups that no
+    /// longer have a corresponding session.
+    fn rank_groups<A>(
+        conn: &Connection,
+        roots_only: bool,
+        now_ms: i64,
+        groups: HashMap<GroupKey, A>,
+        raw_score: impl Fn(&A) -> f64,
+        best_match: impl Fn(&A) -> (Option<i64>, Option<i64>),
+    ) -> Result<Vec<RankedGroup>, DbError> {
         let mut out = Vec::with_capacity(groups.len());
         for (key, acc) in groups {
-            let mut raw = 0.0;
-            for (ti, &idf) in term_idfs.iter().enumerate() {
-                let title_hit = acc.title_terms.contains(&ti);
-                let body_cnt = acc.body_hits.get(&ti).copied().unwrap_or(0);
-                let meta_hit = acc.meta_terms.contains(&ti);
-                if title_hit {
-                    raw += idf * TITLE_MATCH_SCORE;
-                } else if body_cnt > 0 {
-                    let c = f64::from(body_cnt);
-                    raw += idf * (1.0 + (1.2 * c) / (c + 1.2));
-                } else if meta_hit {
-                    raw += idf * 0.5;
-                }
-            }
+            let raw = raw_score(&acc);
             if raw <= 0.0 {
                 continue;
             }
             let Some((recency_ms, sort_updated_at)) =
-                Self::group_timestamps(conn, &key, filter.roots_only)?
+                Self::group_timestamps(conn, &key, roots_only)?
             else {
                 continue;
             };
             let age_days = now_ms.saturating_sub(recency_ms).max(0) as f64 / DAY_MILLIS;
             let score = raw / (1.0 + age_days / RECENCY_DAYS);
-            let (best_msg_seq, matched_session_id) = match acc.best_msg {
-                Some((_, seq, sid)) => (Some(seq), Some(sid)),
-                None => (None, acc.best_meta_session.map(|(_, sid)| sid)),
-            };
+            let (best_msg_seq, matched_session_id) = best_match(&acc);
             out.push(RankedGroup {
                 key,
                 score,
@@ -1231,86 +1312,37 @@ impl AiSessionDatabase {
                 continue;
             }
 
-            let (
-                match_content,
-                match_content_z,
-                match_index,
-                match_harness,
-                match_session_id,
-                match_title,
-            ) = if let Some(seq) = entry.best_msg_seq {
-                let mut mrows = msg_stmt.query([seq])?;
-                if let Some(mrow) = mrows.next()? {
-                    (
-                        mrow.get::<_, String>(0)?,
-                        mrow.get::<_, Option<Vec<u8>>>(1)?,
-                        mrow.get::<_, i64>(2)?,
-                        mrow.get::<_, i64>(3)?,
-                        mrow.get::<_, String>(4)?,
-                        mrow.get::<_, Option<String>>(5)?,
-                    )
-                } else {
-                    (
-                        String::new(),
-                        None,
-                        0,
-                        entry.key.harness,
-                        entry.key.session_id.clone(),
-                        session.title.clone(),
-                    )
-                }
+            let detail = if let Some(seq) = entry.best_msg_seq {
+                msg_stmt.query_row([seq], MatchDetail::from_message).optional()?
             } else if let Some(sid) = entry.matched_session_id {
-                let mut params = Vec::with_capacity(1 + role_vals.len());
-                params.push(Value::Integer(sid));
-                params.extend(role_vals.iter().cloned());
-                let mut frows = fallback_stmt.query(params_from_iter(params))?;
-                if let Some(frow) = frows.next()? {
-                    (
-                        frow.get::<_, String>(0)?,
-                        frow.get::<_, Option<Vec<u8>>>(1)?,
-                        frow.get::<_, i64>(2)?,
-                        frow.get::<_, i64>(3)?,
-                        frow.get::<_, String>(4)?,
-                        frow.get::<_, Option<String>>(5)?,
-                    )
-                } else {
-                    let mut hrows = handle_stmt.query([sid])?;
-                    if let Some(hrow) = hrows.next()? {
-                        (
-                            String::new(),
-                            None,
-                            0,
-                            hrow.get::<_, i64>(0)?,
-                            hrow.get::<_, String>(1)?,
-                            hrow.get::<_, Option<String>>(2)?,
-                        )
-                    } else {
-                        (
-                            String::new(),
-                            None,
-                            0,
-                            entry.key.harness,
-                            entry.key.session_id.clone(),
-                            session.title.clone(),
-                        )
-                    }
+                let params = std::iter::once(Value::Integer(sid)).chain(role_vals.iter().cloned());
+                match fallback_stmt
+                    .query_row(params_from_iter(params), MatchDetail::from_message)
+                    .optional()?
+                {
+                    Some(found) => Some(found),
+                    None => handle_stmt
+                        .query_row([sid], |row| {
+                            Ok(MatchDetail::without_message(row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .optional()?,
                 }
             } else {
-                (
-                    String::new(),
-                    None,
-                    0,
+                None
+            }
+            .unwrap_or_else(|| {
+                MatchDetail::without_message(
                     entry.key.harness,
                     entry.key.session_id.clone(),
                     session.title.clone(),
                 )
-            };
+            });
 
             let title_text = session.title.clone().unwrap_or_default();
-            let body = if match_content.is_empty() && match_content_z.is_none() {
+            let body = if detail.content.is_empty() && detail.compressed.is_none() {
                 String::new()
             } else {
-                Self::body_from_parts(match_content, match_content_z).unwrap_or_else(|err| {
+                Self::body_from_parts(detail.content, detail.compressed).unwrap_or_else(|err| {
                     warn!(?err, "failed to decode matched ai-session message; empty preview");
                     String::new()
                 })
@@ -1318,8 +1350,8 @@ impl AiSessionDatabase {
             let preview = Self::preview_snippet(&body, &query_terms, SNIPPET_TOKENS);
 
             let matched_handle = HarnessSession {
-                harness: Self::harness_from_repr(match_harness)?,
-                session: NativeSessionId::from(match_session_id),
+                harness: Self::harness_from_repr(detail.harness)?,
+                session: NativeSessionId::from(detail.session_id),
             };
             let (title, matched) = if matched_handle == session.handle {
                 (query_terms.highlight(highlighter, &title_text), None)
@@ -1329,7 +1361,7 @@ impl AiSessionDatabase {
                 } else {
                     highlighter.as_highlighted(highlighter.sanitize(&title_text).into_owned())
                 };
-                let matched_title = match_title.unwrap_or_default();
+                let matched_title = detail.title.unwrap_or_default();
                 (
                     title,
                     Some(MatchedSession {
@@ -1343,7 +1375,7 @@ impl AiSessionDatabase {
                 session,
                 title,
                 preview: query_terms.highlight(highlighter, &preview),
-                message_index: u64::try_from(match_index).unwrap_or(0),
+                message_index: u64::try_from(detail.index).unwrap_or(0),
                 matched,
                 score: entry.score,
             });
@@ -1468,5 +1500,57 @@ mod tests {
         assert_eq!(hits[0].session.handle, target);
         assert_eq!(hits[0].message_index, 1);
         assert_eq!(hits[0].preview.to_plain().text, "wildflower");
+    }
+
+    #[rstest]
+    #[case::session_only(None, true)]
+    #[case::missing_message(Some(-1), true)]
+    #[case::no_match(None, false)]
+    #[tokio::test]
+    async fn a_missing_preview_keeps_the_session(
+        #[case] seq: Option<i64>,
+        #[case] use_session: bool,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut msg = message_in(&sample_handle(), 0, "unrelated");
+        msg.session_title = Some("orchid".to_owned());
+        db.append(&msg).await.unwrap();
+
+        let hits = db
+            .reader
+            .run(move |conn| {
+                let (id, harness, session_id) =
+                    conn.query_row("SELECT id, harness, session_id FROM sessions", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?;
+                let entry = RankedGroup {
+                    key: GroupKey {
+                        harness,
+                        session_id,
+                    },
+                    score: 1.0,
+                    sort_updated_at: 0,
+                    best_msg_seq: seq,
+                    matched_session_id: use_session.then_some(id),
+                };
+                // Simulate a role filter that excludes this session's only message.
+                AiSessionDatabase::hydrate_matches(
+                    conn,
+                    &[entry],
+                    &SearchTerms::Typed("orchid".to_owned()),
+                    &SessionFilter::default(),
+                    " AND 0",
+                    &[],
+                    None,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.handle, sample_handle());
+        assert_eq!(hits[0].title.to_plain().text, "orchid");
+        assert!(hits[0].preview.to_plain().text.is_empty());
+        assert_eq!(hits[0].message_index, 0);
+        assert!(hits[0].matched.is_none());
     }
 }
