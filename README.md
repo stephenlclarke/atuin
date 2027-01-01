@@ -27,6 +27,7 @@
 
 <p align="center">
   <a href="https://sonarcloud.io/summary/new_code?id=stephenlclarke_atuin"><img alt="Quality Gate Status" src="https://sonarcloud.io/api/project_badges/measure?project=stephenlclarke_atuin&amp;metric=alert_status" /></a>
+  <a href="https://sonarcloud.io/summary/new_code?id=stephenlclarke_atuin"><img alt="Coverage" src="https://sonarcloud.io/api/project_badges/measure?project=stephenlclarke_atuin&amp;metric=coverage" /></a>
   <a href="https://sonarcloud.io/summary/new_code?id=stephenlclarke_atuin"><img alt="Bugs" src="https://sonarcloud.io/api/project_badges/measure?project=stephenlclarke_atuin&amp;metric=bugs" /></a>
   <a href="https://sonarcloud.io/summary/new_code?id=stephenlclarke_atuin"><img alt="Code Smells" src="https://sonarcloud.io/api/project_badges/measure?project=stephenlclarke_atuin&amp;metric=code_smells" /></a>
   <a href="https://sonarcloud.io/summary/new_code?id=stephenlclarke_atuin"><img alt="Security Rating" src="https://sonarcloud.io/api/project_badges/measure?project=stephenlclarke_atuin&amp;metric=security_rating" /></a>
