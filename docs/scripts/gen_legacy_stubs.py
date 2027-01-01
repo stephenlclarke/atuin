@@ -53,8 +53,10 @@ _MkdocsLoader.add_constructor("!ENV", lambda loader, node: None)
 
 
 def _md_to_url(md_path: str) -> str:
-    trimmed = md_path.removesuffix("index.md")
-    return trimmed if trimmed != md_path else md_path.removesuffix(".md") + "/"
+    parent, _, name = md_path.rpartition("/")
+    if name == "index.md":
+        return parent + "/" if parent else ""
+    return md_path.removesuffix(".md") + "/"
 
 
 def _redirect_maps(config: Mapping[str, object]) -> Mapping[str, str]:

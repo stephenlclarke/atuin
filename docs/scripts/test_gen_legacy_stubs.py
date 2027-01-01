@@ -25,6 +25,11 @@ class Redirects(unittest.TestCase):
         page = (self.output / "cli/search/index.html").read_text()
         self.assertIn('href="/latest/reference/search/"', page)
 
+    def test_only_an_exact_index_filename_collapses(self):
+        self.generate("cli/reindex.md", "reference/reindex.md")
+        page = (self.output / "cli/reindex/index.html").read_text()
+        self.assertIn('href="/latest/reference/reindex/"', page)
+
     def test_rejects_parent_components(self):
         with self.assertRaises(ValueError):
             self.generate("cli/../../outside.md", "index.md")
