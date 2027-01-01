@@ -291,7 +291,7 @@ async fn login_reports_the_session_to_a_running_daemon(
         wait_until("the daemon heard of the session", heard);
     } else {
         // The login returns once a report would have reached the daemon.
-        std::thread::sleep(Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!heard());
     }
 }

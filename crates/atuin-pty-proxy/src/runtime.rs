@@ -143,6 +143,24 @@ enum Error {
     Io(#[from] std::io::Error),
 }
 
+fn bind_socket(
+    tty_name: Option<PathBuf>,
+) -> Result<(SocketServer, atuin_common::fs::RemoveOnDropPath), InitError> {
+    let tty_name = tty_name.ok_or(InitError::GetPath)?;
+    // portable-pty doesn't give us access to the child FD, so we have to open it by path.
+    let tty_fd = std::fs::File::open(&tty_name).map_err(InitError::Open)?;
+    let tty_id = TtyId::from_fd(tty_fd).ok_or(InitError::NotATerminal)?;
+    let socket_path = screen::socket_path(tty_id).map_err(InitError::CreateSocket)?;
+
+    // A previous proxy on this PTY may have died without cleaning up. Its socket is
+    // definitely no longer in use (otherwise we wouldn't have been given its PTY), so
+    // delete it.
+    let _ = std::fs::remove_file(&socket_path);
+    let server = SocketServer::new(&socket_path).map_err(InitError::BindSocket)?;
+    let path = atuin_common::fs::RemoveOnDropPath(socket_path);
+    Ok((server, path))
+}
+
 async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let terminal::WindowSize {
         rows,
@@ -160,25 +178,10 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         })
         .map_err(|e| Error::OpenPty(e.into()))?;
 
-    // The PTY proxy server and the path of its socket.
-    let server_and_path: Option<(SocketServer, atuin_common::fs::RemoveOnDropPath)> = pair
-        .master
-        .tty_name()
-        .ok_or(InitError::GetPath)
-        .and_then(|tty_name| {
-            // portable-pty doesn't give us access to the child FD, so we have to open it by path.
-            let tty_fd = std::fs::File::open(&tty_name).map_err(InitError::Open)?;
-            let tty_id = TtyId::from_fd(tty_fd).ok_or(InitError::NotATerminal)?;
-            let socket_path = screen::socket_path(tty_id).map_err(InitError::CreateSocket)?;
-
-            // A previous proxy on this PTY may have died without cleaning up. Its socket is
-            // definitely no longer in use (otherwise we wouldn't have been given its PTY), so
-            // delete it.
-            let _ = std::fs::remove_file(&socket_path);
-            let server = SocketServer::new(&socket_path).map_err(InitError::BindSocket)?;
-            let path = atuin_common::fs::RemoveOnDropPath(socket_path);
-            Ok::<_, InitError>((server, path))
-        })
+    let tty_name = pair.master.tty_name();
+    let server_and_path = tokio::task::spawn_blocking(move || bind_socket(tty_name))
+        .await
+        .map_err(std::io::Error::other)?
         .inspect_err(|e| userio::log::error!("pty-proxy-server-init-failed", error = e.to_string()))
         .ok();
 

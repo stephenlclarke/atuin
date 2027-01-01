@@ -621,7 +621,9 @@ mod tests {
                 .execute(&mut *conn)
                 .await
                 .unwrap();
-            std::thread::sleep(Duration::from_micros(trial * 97 % 2000));
+            // Keep sub-millisecond offsets without occupying an async worker.
+            let delay = Duration::from_micros(trial * 97 % 2000);
+            tokio::task::spawn_blocking(move || std::thread::sleep(delay)).await.unwrap();
             // one transaction: the anchor and the trigger go, `k` takes the anchor's rowid and `w`
             // the trigger's
             let mut tx = conn.begin().await.unwrap();
