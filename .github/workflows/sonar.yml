@@ -34,6 +34,8 @@ jobs:
           rustup component add llvm-tools-preview clippy
           sudo apt-get update
           sudo apt-get install -y zsh fish xz-utils dbus-daemon xvfb xclip tmux mesa-vulkan-drivers libvulkan1 libssl-dev pkg-config
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core dbus-x11 gedit xfwm4 xdotool fonts-dejavu-core
           # Group-writable completion paths make compinit prompt inside the PTY tests.
           zsh -fc 'autoload -U compaudit; compaudit || true' | while IFS= read -r path; do
             case "$path" in
@@ -84,6 +86,19 @@ jobs:
           cargo llvm-cov nextest --locked -p atuin -p atuin-ai -p atuin-client -p atuin-common -p atuin-daemon \
             --features atuin/desktop-capture --lib --bins --test e2e_daemon --no-report --retries 1 \
             -E 'test(desktop_capture) | test(prompt_context) | test(tools::desktop) | binary(atuin-desktop-capture) | binary(e2e_daemon)'
+      - name: Check the CLI, MCP and local Hub with temporary homes
+        run: |
+          export LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/atuin-%4m.profraw"
+          export ATUIN_TEST_BINARY="$PWD/target/llvm-cov-target/debug/atuin"
+          "$RUNNER_TEMP/docs-venv/bin/python" -B -m unittest discover -v -s crates/atuin/tests/cli
+      - name: Verify desktop capture in private X11 sessions
+        run: |
+          export LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/atuin-%4m.profraw"
+          export ATUIN="$PWD/target/llvm-cov-target/debug/atuin"
+          export TIMEOUT=240
+          for scenario in setup-apps keepon-toolkit stop-noapps; do
+            bash crates/atuin-desktop-capture/harness/session.sh x11 "$scenario"
+          done
       - name: Render synthetic Wrapped films with software Vulkan
         run: |
           set -o pipefail

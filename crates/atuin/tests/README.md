@@ -57,3 +57,21 @@ Copy a file in [shells/](shells/). `rstest` runs every PTY test against each
 - `required_files`: environment variables and default file paths. Caller values
   override defaults; `$HOME` expands to the caller's home. Resolved paths are
   passed to the shell. See [bash-blesh.toml](shells/bash-blesh.toml).
+
+## Fork coverage checks
+
+The fork runs the CLI, daemon and MCP tests against an isolated home. The
+Hub fixture uses a loopback gRPC server and the schema from the local Rust build.
+Run the checks from the repository root with the default target directory.
+
+```sh
+cargo build --locked -p atuin --features desktop-capture --bins
+ATUIN_TEST_BINARY="$PWD/target/debug/atuin" uv run --project docs --locked --group coverage \
+  python -B -m unittest discover -v -s crates/atuin/tests/cli
+```
+
+The [desktop harness](../../atuin-desktop-capture/harness/README.md)
+uses private Linux desktops for the capture tests. The fork also runs the
+Wrapped studio in a pseudo-terminal with simulated Kitty and sixel replies.
+The [coverage workflow](../../../.github/workflows/sonar.yml) shows how
+to generate the fixture films and run those checks.
