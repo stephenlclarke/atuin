@@ -659,4 +659,87 @@ mod tests {
     fn no_browser_on_headless_unix() {
         assert_eq!(browser_launcher(|_| false), None);
     }
+
+    async fn login_session(hub: &MockServer) -> HubAuthSession {
+        let code = "code /+?&";
+        Mock::given(method("POST"))
+            .and(path("/auth/cli/code"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"code":code})),
+            )
+            .expect(1)
+            .mount(hub)
+            .await;
+        let session = HubAuthSession::start(&hub.uri().parse().unwrap()).await.unwrap();
+        assert_eq!(session.auth_url.path(), "/auth/cli");
+        assert_eq!(session.auth_url.query_pairs().collect::<Vec<_>>(), [(
+            "code".into(),
+            code.into()
+        )]);
+        session
+    }
+
+    fn poll_response(status: u16, body: serde_json::Value) -> Mock {
+        Mock::given(method("POST"))
+            .and(path("/auth/cli/verify"))
+            .and(wiremock::matchers::query_param("code", "code /+?&"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .up_to_n_times(1)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn poll_waits_for_confirmation_and_recovers_from_an_outage() {
+        let hub = MockServer::start().await;
+        let session = login_session(&hub).await;
+        for status in [401, 503, 200] {
+            poll_response(status, serde_json::json!({})).mount(&hub).await;
+        }
+        poll_response(200, serde_json::json!({"token":API_TOKEN,"user_id":"example"}))
+            .mount(&hub)
+            .await;
+        let result = session
+            .wait_for_completion(Duration::from_secs(5), Duration::from_millis(1), "waiting")
+            .await
+            .unwrap();
+        assert_eq!(result.token.expose_secret(), API_TOKEN);
+        assert_eq!(result.user_id.as_deref(), Some("example"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn rejected_login_stops_polling() {
+        let hub = MockServer::start().await;
+        let session = login_session(&hub).await;
+        poll_response(200, serde_json::json!({"error":"declined"})).mount(&hub).await;
+        let error = session
+            .wait_for_completion(Duration::from_secs(5), Duration::from_millis(1), "waiting")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("declined"));
+    }
+
+    #[rstest]
+    #[case(429, "Rate limited")]
+    #[case(503, "Service unavailable")]
+    #[case(400, "unavailable here")]
+    #[tokio::test]
+    async fn login_code_failure_includes_the_reason_or_retry_advice(
+        #[case] status: u16,
+        #[case] expected: &str,
+    ) {
+        let hub = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/cli/code"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({"reason":"unavailable here"})),
+            )
+            .expect(1)
+            .mount(&hub)
+            .await;
+        let err = HubAuthSession::start(&hub.uri().parse().unwrap()).await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 }

@@ -1,7 +1,9 @@
 """Check setup against local agent stubs and disposable startup files."""
 
 import json
+import sys
 import tomllib
+import unittest
 
 from test_workflows import Sandbox
 
@@ -66,6 +68,7 @@ class Setup(Sandbox):
         self.assertEqual(settings["sync_address"].rstrip("/"), server)
         self.assertEqual(settings["sync"]["mode"], "upload")
 
+    @unittest.skipUnless(sys.platform == "linux", "uses the Linux daemon manager")
     def test_local_capture_lifecycle(self):
         args = ("--agents", "pi")
         try:
