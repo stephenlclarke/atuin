@@ -2,11 +2,31 @@
 # chatgpt.com. Chromium leaves those blanks out of the text that it reports, and capture puts
 # back the ones that the page shows. Spans that touch stay one word.
 capture_start 'apps = "all"' || return
-chromium_ "file://$P/blanks.html"
-sleep 8
-can_focus && focus chromium
-sleep 3
-segment=$(find_segment --app chromium Touching spans)
+if [ -n "${TEST_CHROME:-}" ]; then
+    # Use the browser supplied by the Linux runner in this private session.
+    gsettings set org.gnome.desktop.interface toolkit-accessibility true || return
+    GTK_MODULES=atk-bridge GNOME_ACCESSIBILITY=1 "$TEST_CHROME" \
+        --force-renderer-accessibility=complete --disable-gpu --disable-dev-shm-usage \
+        --no-first-run --no-sandbox --password-store=basic --user-data-dir="$HOME/browser" \
+        "file://$P/blanks.html" > "$W/chrome.log" 2>&1 &
+    # Chromium and Google Chrome use different application names on the bus.
+    app=
+    for _ in $(seq 60); do
+        app=$("$ATUIN" desktop-capture log --style json | "$PY" -c '
+import json, sys
+print(next((row["app"] for row in json.load(sys.stdin)
+            if "Blanks between words" in row["title"] and row["snapshots"]), ""))')
+        [ -z "$app" ] || break
+        sleep 1
+    done
+else
+    chromium_ "file://$P/blanks.html"
+    sleep 8
+    can_focus && focus chromium
+    sleep 3
+    app=chromium
+fi
+segment=$(find_segment --app "$app" Touching spans)
 text=$("$ATUIN" desktop-capture show "${segment:-00000000-0000-0000-0000-000000000000}" 2> /dev/null)
 capture_stop
 records

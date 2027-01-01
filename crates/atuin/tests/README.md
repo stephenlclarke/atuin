@@ -75,3 +75,13 @@ uses private Linux desktops for the capture tests. The fork also runs the
 Wrapped studio in a pseudo-terminal with simulated Kitty and sixel replies.
 The [coverage workflow](../../../.github/workflows/sonar.yml) shows how
 to generate the fixture films and run those checks.
+
+The workflow sets `TEST_CHROME` to the Chrome executable for the
+`blanks` scenario. That scenario checks word spacing on a local HTML page.
+Run it only in the harness's disposable desktop.
+
+To test the Wrapped CLI with synthetic activity, run
+`python3 crates/atuin-wrapped-gfx/tests/playback.py --cli target/debug/atuin`.
+Explicit graphics mode in a debug build allows 90 seconds for a software
+adapter to start. Release builds still allow 10 seconds in that mode.
+Automatic selection keeps its one-second limit.

@@ -66,6 +66,7 @@ jobs:
           COVERAGE_FILE: ${{ runner.temp }}/.coverage
         run: |
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run -m unittest discover -s docs/scripts
+          "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append -m unittest discover -s crates/atuin-common/tests
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append -m unittest discover -s crates/atuin-desktop-capture/tests
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append -m unittest discover -s crates/atuin/assets/wrapped/logotype
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append crates/atuin/assets/wrapped/logotype/generate.py --check
@@ -96,7 +97,8 @@ jobs:
           export LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/atuin-%4m.profraw"
           export ATUIN="$PWD/target/llvm-cov-target/debug/atuin"
           export TIMEOUT=240
-          for scenario in setup-apps keepon-toolkit stop-noapps; do
+          export TEST_CHROME=google-chrome
+          for scenario in setup-apps keepon-toolkit stop-noapps blanks; do
             bash crates/atuin-desktop-capture/harness/session.sh x11 "$scenario"
           done
       - name: Render synthetic Wrapped films with software Vulkan
@@ -119,6 +121,7 @@ jobs:
           export LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/atuin-%4m.profraw"
           python3 crates/atuin-wrapped-gfx/tests/playback.py \
             target/llvm-cov-target/debug/examples/studio "$films/typical.ndjson"
+          python3 crates/atuin-wrapped-gfx/tests/playback.py --cli target/llvm-cov-target/debug/atuin
       - name: Export workspace coverage
         run: |
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/raw.lcov"
