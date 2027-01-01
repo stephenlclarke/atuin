@@ -69,7 +69,10 @@ impl Frame {
     /// first letter. Any other pair is two words.
     #[must_use]
     pub fn leaves_room_for(self, next: Self) -> bool {
-        !self.shares_line(next) || next.x > self.right() + Self::TOUCH_TOLERANCE
+        // Chromium rounds character bounds outwards. The first character of a
+        // wrapped line can overlap the previous line by one pixel.
+        let wrapped = next.right() < self.x && next.y > self.y && next.y >= self.bottom() - 1.0;
+        wrapped || !self.shares_line(next) || next.x > self.right() + Self::TOUCH_TOLERANCE
     }
 
     /// Whether the two frames overlap vertically, as two pieces of one line of text do.
@@ -410,6 +413,9 @@ mod tests {
     #[case::touching(text_box(0, 0, 9, 19), text_box(9, 0, 9, 19), false)]
     #[case::overlapping(text_box(0, 0, 9, 19), text_box(8, 0, 9, 19), false)]
     #[case::a_blank_apart(text_box(0, 0, 9, 19), text_box(13, 0, 9, 19), true)]
+    #[case::rounded_wrap(text_box(155, 278, 12, 20), text_box(34, 297, 10, 20), true)]
+    #[case::right_to_left(text_box(155, 278, 12, 20), text_box(145, 278, 10, 20), false)]
+    #[case::one_pixel_high(text_box(5, 1, 4, 1), text_box(1, 1, 4, 1), false)]
     #[case::next_line(text_box(300, 0, 9, 19), text_box(0, 22, 9, 19), true)]
     #[case::raised_on_one_line(text_box(0, 4, 9, 15), text_box(9, 0, 6, 10), false)]
     #[case::extents_at_the_limits(
