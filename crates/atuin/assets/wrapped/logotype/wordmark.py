@@ -22,7 +22,9 @@ LETTERS = ["A", "A_counter", "t", "u", "i_dot", "i_stem", "n"]
 # The numbers of arguments of each command that the parser handles.
 ARITY = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Z": 0}
 
-TOKEN = re.compile(r"([A-Za-z])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
+MANTISSA = r"(?:\d+\.?\d*|\.\d+)"
+EXPONENT = r"(?:[eE][-+]?\d+)?"
+TOKEN = re.compile(rf"([A-Za-z])|([-+]?{MANTISSA}{EXPONENT})")
 SEPARATORS = re.compile(r"[\s,]*")
 
 
@@ -62,6 +64,13 @@ def _tokens(d):
         position = SEPARATORS.match(d, match.end()).end()
 
 
+def _arguments(tokens, position, arity, command):
+    arguments = tokens[position : position + arity]
+    if len(arguments) < arity or any(isinstance(a, str) for a in arguments):
+        raise ValueError(f"{command!r} needs {arity} numbers, and has {arguments}")
+    return tuple(arguments)
+
+
 def _commands(d):
     """Each command of `d` with one set of its arguments, with implicit repeats spelled out."""
     tokens = list(_tokens(d))
@@ -79,10 +88,7 @@ def _commands(d):
             continue
         sets = 0
         while i < len(tokens) and not isinstance(tokens[i], str):
-            arguments = tokens[i : i + arity]
-            if len(arguments) < arity or any(isinstance(a, str) for a in arguments):
-                raise ValueError(f"{command!r} needs {arity} numbers, and has {arguments}")
-            yield command, tuple(arguments)
+            yield command, _arguments(tokens, i, arity, command)
             i += arity
             sets += 1
             # The pairs after a moveto's first pair are linetos.
@@ -177,13 +183,17 @@ def coverage(polygons, width, height, samples):
         for sample in range(samples):
             y = row + (sample + 0.5) / samples
             for start, end in _filled_spans(row_edges, y):
-                start = max(start, 0.0)
-                end = min(end, float(width))
-                for column in range(int(math.floor(start)), min(int(math.ceil(end)), width)):
-                    overlap = min(end, column + 1) - max(start, column)
-                    if overlap > 0:
-                        grid[row][column] += overlap * weight
+                _add_span(grid[row], start, end, weight)
     return [[min(1.0, round(value, 9)) for value in line] for line in grid]
+
+
+def _add_span(row, start, end, weight):
+    start = max(start, 0.0)
+    end = min(end, float(len(row)))
+    for column in range(math.floor(start), math.ceil(end)):
+        overlap = min(end, column + 1) - max(start, column)
+        if overlap > 0:
+            row[column] += overlap * weight
 
 
 def _filled_spans(edges, y):

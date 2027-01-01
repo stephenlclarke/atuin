@@ -65,6 +65,10 @@ def _fit_truecolor(targets, shape_mask):
         if best is None or key < best[0]:
             best = (key, mask, picks)
     _, mask, (inside, outside) = best
+    return _cell(mask, inside, outside)
+
+
+def _cell(mask, inside, outside):
     inside = outside if inside is None else inside
     outside = inside if outside is None else outside
     if color.distance(inside, outside) < 1e-7:

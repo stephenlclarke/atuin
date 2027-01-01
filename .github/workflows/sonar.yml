@@ -33,7 +33,7 @@ jobs:
         run: |
           rustup component add llvm-tools-preview clippy
           sudo apt-get update
-          sudo apt-get install -y zsh fish xz-utils dbus-daemon xvfb xclip tmux libssl-dev pkg-config
+          sudo apt-get install -y zsh fish xz-utils dbus-daemon xvfb xclip tmux mesa-vulkan-drivers libvulkan1 libssl-dev pkg-config
           # Group-writable completion paths make compinit prompt inside the PTY tests.
           zsh -fc 'autoload -U compaudit; compaudit || true' | while IFS= read -r path; do
             case "$path" in
@@ -66,6 +66,7 @@ jobs:
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run -m unittest discover -s docs/scripts
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append -m unittest discover -s crates/atuin-desktop-capture/tests
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append -m unittest discover -s crates/atuin/assets/wrapped/logotype
+          "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append crates/atuin/assets/wrapped/logotype/generate.py --check
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage run --append .github/dist-workflow.py
           "$RUNNER_TEMP/docs-venv/bin/python" -m coverage xml -o "$RUNNER_TEMP/python-coverage.xml"
       - name: Measure workspace tests
@@ -74,11 +75,32 @@ jobs:
           ATUIN_E2E_REQUIRE_SHELLS: "1"
           NEXTEST_PROFILE: coverage
         run: |
+          export ATUIN_TEST_FILM_DIR="$RUNNER_TEMP/films"
+          mkdir -p "$ATUIN_TEST_FILM_DIR"
           cargo llvm-cov clean --workspace
           cargo llvm-cov nextest --locked --workspace --lib --bins --tests --no-report --retries 1
           cargo llvm-cov nextest --locked -p atuin -p atuin-ai -p atuin-client -p atuin-common -p atuin-daemon \
             --features atuin/desktop-capture --lib --bins --test e2e_daemon --no-report --retries 1 \
             -E 'test(desktop_capture) | binary(e2e_daemon)'
+      - name: Render synthetic Wrapped films with software Vulkan
+        run: |
+          set -o pipefail
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          films="$RUNNER_TEMP/films"
+          studio() {
+            cargo llvm-cov run --locked --no-report -p atuin-wrapped-gfx --example studio -- "$@"
+          }
+          studio stills "$films/typical.ndjson" --software --size 480x300 --out "$films/screens"
+          test -s "$films/screens/00-intro-0.png"
+          test -s "$films/screens/14-final-card-0.png"
+          for profile in artisan agents; do
+            studio record "$films/$profile.ndjson" --fps 2 --size 320x200 --grid 80x24 \
+              --software --format kitty-zlib 2>&1 | tee "$films/$profile.log"
+            grep -Eq 'final card: [1-9][0-9]* bytes' "$films/$profile.log"
+          done
+      - name: Export workspace coverage
+        run: |
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/atuin.lcov"
           grep -qE '^DA:[0-9]+,[1-9]' "$RUNNER_TEMP/atuin.lcov"
       - name: Verify the project uses the previous version as its baseline

@@ -937,3 +937,50 @@ fn zone_name(tz: &TimeZone, at: Timestamp) -> String {
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use jiff::civil::date;
+    use rstest::rstest;
+
+    use super::super::{DemoProfile, Effects, SceneEnv, WrappedYear, feature};
+    use super::{TimeZone, film_scenes, film_start, wire};
+
+    #[rstest]
+    #[case::typical(DemoProfile::Typical, "typical")]
+    #[case::artisan(DemoProfile::Artisan, "artisan")]
+    #[case::agents(DemoProfile::AgentHeavy, "agents")]
+    fn demo_film_round_trips(#[case] profile: DemoProfile, #[case] name: &str) {
+        let now = date(2026, 12, 7).at(12, 0, 0, 0).to_zoned_datetime(TimeZone::UTC).unwrap();
+        let year = WrappedYear::resolve(Some(2026), &now).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let env = SceneEnv {
+            home: Some(home.path().to_owned()),
+            zdotdir: None,
+            config_home: None,
+            shell: profile.viewer_shell(),
+            search_path: std::ffi::OsString::new(),
+        };
+        let facts = profile.facts(year);
+        let mut actions = Vec::new();
+        let start = film_start(2026, true, env.home.as_deref(), &mut actions);
+        let feature = feature(&facts, &env, Effects::Simulated);
+        let count = feature.scenes.len();
+        let (scenes, copy) = film_scenes(&facts, feature, env.home.as_deref(), &mut actions);
+        assert!(count > 1 && copy.is_some() && scenes.card.is_some());
+        assert_eq!(scenes.scenes.len(), count + 1);
+        assert_eq!(scenes.scenes.last().unwrap().name, "final card");
+
+        let mut film = Vec::new();
+        for message in [wire::ToSidecar::Film(start), wire::ToSidecar::Scenes(scenes)] {
+            let json = serde_json::to_string(&message).unwrap();
+            assert_eq!(serde_json::from_str::<wire::ToSidecar>(&json).unwrap(), message);
+            film.push(json);
+        }
+        // The studio can render the exact protocol messages from this synthetic year.
+        if let Some(dir) = atuin_common::env::var_os("ATUIN_TEST_FILM_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.ndjson"));
+            std::fs::write(path, film.join("\n")).unwrap();
+        }
+    }
+}

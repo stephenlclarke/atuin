@@ -75,9 +75,10 @@ def painting(rows, depth):
         keys.append("".join(line))
     lines = [f"    {depth}: Painting {{", "        glyphs: &["]
     lines += [f'            "{"".join(cell.glyph for cell in row)}",' for row in rows]
-    lines += ["        ],", "        keys: &["]
+    close_array = "        ],"
+    lines += [close_array, "        keys: &["]
     lines += [f'            "{row}",' for row in keys]
-    lines += ["        ],", "        styles: &["]
+    lines += [close_array, "        styles: &["]
     for (fg, bg), key in styles.items():
         lines += [
             "            KeyedStyle {",
@@ -86,7 +87,7 @@ def painting(rows, depth):
             f"                bg: {rust_option(bg, depth)},",
             "            },",
         ]
-    lines += ["        ],", "    },"]
+    lines += [close_array, "    },"]
     return lines
 
 
