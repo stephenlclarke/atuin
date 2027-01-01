@@ -672,6 +672,27 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case::restore(Some("old"), "ours", Some("old"))]
+    #[case::remove(None, "ours", None)]
+    #[case::keep_another_writer(Some("old"), "theirs", Some("theirs"))]
+    fn catalog_rollback_only_undoes_our_write(
+        #[case] original: Option<&str>,
+        #[case] current: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let locks = lock(home.path(), "session_test").unwrap();
+        let projects = home.path().join("projects.json");
+        fs::write(&projects, current).unwrap();
+        restore_catalog(true, &locks, &projects, "ours", original).unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(fs::read_to_string(&projects).unwrap(), expected);
+        } else {
+            assert!(!projects.try_exists().unwrap());
+        }
+    }
+
+    #[rstest]
     fn release_preserves_replacement_locks() {
         let home = tempfile::tempdir().unwrap();
         let locks = lock(home.path(), "session_test").unwrap();

@@ -1412,6 +1412,29 @@ mod tests {
     }
 
     #[rstest]
+    #[case::complete(3,&["a",">bcde",">界"])]
+    #[case::stopped(2,&["a",">bcde"])]
+    fn a_carried_word_can_fill_the_shorter_continuation_line(
+        #[case] limit: usize,
+        #[case] expected: &[&str],
+    ) {
+        let mut lines = Vec::new();
+        wrap(
+            &[],
+            &[Span::raw(">")],
+            &[Span::raw("a bcde界")],
+            6,
+            true,
+            Style::default(),
+            &mut |line| {
+                lines.push(line.to_string());
+                lines.len() < limit
+            },
+        );
+        assert_eq!(lines, expected);
+    }
+
+    #[rstest]
     fn flat_rendering_runs_blocks_onto_one_line() {
         let source = "## Fixed\n\n- the `sync` test\n- the **flaky** one\n\n```\nfoo   bar\n```";
         let line = render_flat(source, &[], 80, &styles());
