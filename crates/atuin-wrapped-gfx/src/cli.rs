@@ -79,6 +79,9 @@ pub(crate) struct PlayArgs {
 #[derive(Debug, clap::Args)]
 pub(crate) struct DemoArgs {
     pub film: PathBuf,
+    /// Allow a software rasterizer when playing a fixture.
+    #[arg(long)]
+    pub software: bool,
     #[arg(long, value_enum, default_value_t = ViewerArg::Keys)]
     pub viewer: ViewerArg,
     #[arg(long, default_value_t = 60)]

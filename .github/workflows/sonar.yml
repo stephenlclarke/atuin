@@ -74,6 +74,8 @@ jobs:
           ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
           ATUIN_E2E_REQUIRE_SHELLS: "1"
           NEXTEST_PROFILE: coverage
+          # Share a bounded pool of profiles per executable across short-lived children.
+          LLVM_PROFILE_FILE_NAME: "atuin-%4m.profraw"
         run: |
           export ATUIN_TEST_FILM_DIR="$RUNNER_TEMP/films"
           mkdir -p "$ATUIN_TEST_FILM_DIR"
@@ -99,6 +101,9 @@ jobs:
               --software --format kitty-zlib 2>&1 | tee "$films/$profile.log"
             grep -Eq 'final card: [1-9][0-9]* bytes' "$films/$profile.log"
           done
+          export LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/atuin-%4m.profraw"
+          python3 crates/atuin-wrapped-gfx/tests/playback.py \
+            target/llvm-cov-target/debug/examples/studio "$films/typical.ndjson"
       - name: Export workspace coverage
         run: |
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/raw.lcov"

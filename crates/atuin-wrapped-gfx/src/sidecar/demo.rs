@@ -115,7 +115,7 @@ fn demo_on_terminal(args: &DemoArgs) -> Result<u8, DemoError> {
     super::parent::log_to_file();
     let (start, scenes, reports) = read_fixture(&args.film)?;
     let fps = Fps::new(args.fps)?;
-    let gpu = start_gpu(false, super::render_budget(false))?;
+    let gpu = start_gpu(args.software, super::render_budget(args.software))?;
     #[expect(clippy::disallowed_methods, reason = "a developer subcommand without settings")]
     let hints = Hints::from_lookup(|name| std::env::var_os(name));
     let backend = match args.backend {
