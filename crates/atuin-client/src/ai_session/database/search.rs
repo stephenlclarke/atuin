@@ -1389,7 +1389,7 @@ impl AiSessionDatabase {
 mod tests {
     use rstest::rstest;
 
-    use super::super::tests::{message_in, sample_handle};
+    use super::super::tests::{message_in, sample_handle, search};
     use super::*;
 
     #[rstest]
@@ -1435,5 +1435,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found, expected);
+    }
+
+    // The split between selective and full scans is at 32 candidate sessions.
+    #[rstest]
+    #[case::selective(32, 2)]
+    #[case::full_scan(33, 2)]
+    #[case::highest_mask_bit(1, 64)]
+    #[tokio::test]
+    async fn split_title_and_body_terms_keep_the_matching_message(
+        #[case] count: usize,
+        #[case] term_count: usize,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let title = (1..term_count).map(|i| format!("keyword{i}")).collect::<Vec<_>>().join(" ");
+        let target = sample_handle();
+        for index in 0..count {
+            let mut session = target.clone();
+            if index != 0 {
+                session.session = NativeSessionId::from(format!("other-{index}"));
+            }
+            let mut msg = message_in(&session, 0, "unrelated");
+            msg.session_title = Some(title.clone());
+            db.append(&msg).await.unwrap();
+        }
+        let mut msg = message_in(&target, 1, "wildflower");
+        msg.session_title = Some(title.clone());
+        db.append(&msg).await.unwrap();
+
+        let hits = search(&db, &format!("{title} wildflower")).await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.handle, target);
+        assert_eq!(hits[0].message_index, 1);
+        assert_eq!(hits[0].preview.to_plain().text, "wildflower");
     }
 }
