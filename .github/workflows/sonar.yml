@@ -1,0 +1,67 @@
+name: Fork coverage
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - README.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-coverage
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    if: github.repository == 'stephenlclarke/atuin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: sonar
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the workspace toolchain and test dependencies
+        run: |
+          rustup component add llvm-tools-preview clippy
+          sudo apt-get update
+          sudo apt-get install -y zsh fish xz-utils dbus-daemon xvfb xclip tmux libssl-dev pkg-config
+          .buildkite/scripts/install-blesh.sh
+          .buildkite/scripts/start-postgres.sh
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.146
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-coverage
+      - name: Measure workspace tests
+        env:
+          ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
+          ATUIN_E2E_REQUIRE_SHELLS: "1"
+        run: |
+          cargo llvm-cov nextest --locked --workspace --lib --bins --tests --no-report --retries 1
+          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/atuin.lcov"
+          grep -qE '^DA:[0-9]+,[1-9]' "$RUNNER_TEMP/atuin.lcov"
+      - name: Verify the project uses the previous version as its baseline
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          curl --fail --silent --show-error --retry 3 -H "Authorization: Bearer $SONAR_TOKEN" \
+            'https://sonarcloud.io/api/settings/values?component=stephenlclarke_atuin&keys=sonar.leak.period' |
+            jq -e 'any(.settings[]; .key == "sonar.leak.period" and .value == "previous_version" and .inherited != true)'
+      - uses: SonarSource/sonarqube-scan-action@v8.5.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.projectVersion=${{ github.sha }}
+            -Dsonar.scm.revision=${{ github.sha }}
+            -Dsonar.rust.lcov.reportPaths=${{ runner.temp }}/atuin.lcov
+            -Dsonar.qualitygate.wait=true
