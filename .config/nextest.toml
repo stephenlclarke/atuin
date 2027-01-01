@@ -18,3 +18,9 @@ threads-required = 4
 [profile.ci.junit]
 # Relative to target/nextest/ci/, so test-results/ in the workspace root.
 path = "../../../test-results/junit.xml"
+
+# Instrumentation slows the process-kill tests. On the fork's four-core
+# runner they can exhaust the 120 s limit if all three start together.
+[[profile.coverage.overrides]]
+filter = 'binary(e2e_smolqlite) and test(killing_it_at_any_moment_loses_nothing)'
+threads-required = "num-test-threads"

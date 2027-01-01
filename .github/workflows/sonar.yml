@@ -72,6 +72,7 @@ jobs:
         env:
           ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
           ATUIN_E2E_REQUIRE_SHELLS: "1"
+          NEXTEST_PROFILE: coverage
         run: |
           cargo llvm-cov clean --workspace
           cargo llvm-cov nextest --locked --workspace --lib --bins --tests --no-report --retries 1
