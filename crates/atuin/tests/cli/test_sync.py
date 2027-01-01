@@ -143,3 +143,28 @@ class Sync(Sandbox):
         self.cli("setup", "--only", "--no-hub")
         disabled = json.loads(self.cli(*status, "--style", "json"))
         self.assertEqual(disabled["octavo"]["upload"], "turned-off")
+
+    def test_tagged_push_and_pull_filter_each_direction(self):
+        self.record("echo history-only")
+        self.record("echo another-page")
+        self.cli("kv", "set", "--key", "project", "local-value")
+        self.env["ATUIN_ENCRYPTION_KEY"] = self.cli("key").strip()
+        self.cli("login")
+        self.cli("store", "push", "--tag", "history", "--page", "1")
+        self.assertEqual([tag for _, tag in self.server.series], ["history"])
+        self.cli("store", "push")
+        self.assertEqual(len(self.server.series), 2)
+
+        receiver = Sandbox()
+        receiver.setUp()
+        self.addCleanup(receiver.doCleanups)
+        self.configure(receiver)
+        receiver.env["ATUIN_ENCRYPTION_KEY"] = self.env["ATUIN_ENCRYPTION_KEY"]
+        receiver.cli("login")
+        receiver.cli("store", "pull", "--tag", "history", "--page", "1")
+        history = receiver.cli("history", "list")
+        self.assertIn("history-only", history)
+        self.assertIn("another-page", history)
+        self.assertNotIn("project", receiver.cli("kv", "list"))
+        receiver.cli("store", "pull")
+        self.assertIn("local-value", receiver.cli("kv", "get", "project"))

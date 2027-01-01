@@ -434,6 +434,7 @@ arg-store-pull-page = Page Size
         Page Size
 
         How many records to download at once. Defaults to 100
+arg-store-pull-tag = The tag to download (for example, 'history'). Defaults to all tags. Ignored with --force.
 arg-store-tag = The tag to push (eg, 'history'). Defaults to all tags
 arg-store-push-host = The host to push, in the form of a UUID host ID. Defaults to the current host
 arg-store-push-force = Force push records

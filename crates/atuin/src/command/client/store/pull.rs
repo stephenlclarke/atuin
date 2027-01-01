@@ -15,7 +15,7 @@ use crate::i18n::fl;
 
 #[derive(Args, Debug)]
 pub struct Pull {
-    #[arg(long, short, help = fl!("arg-store-tag"))]
+    #[arg(long, short, help = fl!("arg-store-pull-tag"))]
     pub tag: Option<RecordTag>,
 
     #[arg(
@@ -63,12 +63,7 @@ impl Pull {
     }
 
     async fn pull(&self, settings: &Arc<Settings>, store: SqliteStore, db: &Sqlite) -> Result<()> {
-        // We can actually just use the existing diff/etc to push
-        // 1. Diff
-        // 2. Get operations
-        // 3. Filter operations by
-        //  a) are they a download op?
-        //  b) are they for the host/tag we are pushing here?
+        // Use the sync diff to select downloads for the requested tag.
         let key = paseto_v4::Key::try_load_from_path(&settings.key_path)
             .context("could not load encryption key")?;
         let session = SyncSession::builder()
@@ -97,10 +92,8 @@ impl Pull {
         let operations = operations
             .into_iter()
             .filter(|op| match op {
-                // No noops or downloads thx
                 Operation::Noop { .. } | Operation::Upload { .. } => false,
 
-                // pull, so yes plz to downloads!
                 Operation::Download { series, .. } => {
                     if self.force {
                         return true;
