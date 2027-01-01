@@ -130,19 +130,15 @@ async fn execute_script_with_umask(
     debug!("writing script content to temp file");
     tokio::fs::write(&temp_path, &full_script_content).await?;
 
-    // Make it executable on Unix systems
+    // Close the writable handle before exec, but keep the path until the child exits.
+    let keep_temp_file = temp_file.into_temp_path();
     #[cfg(unix)]
     {
-        debug!("making script executable");
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&temp_path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&temp_path, perms)?;
-    }
+        use std::os::unix::fs::PermissionsExt as _;
 
-    // Store the temp_file to prevent it from being dropped
-    // This ensures it won't be deleted while the script is running
-    let keep_temp_file = temp_file;
+        // The expanded script may contain private values.
+        tokio::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o700)).await?;
+    }
 
     debug!("attempting direct script execution");
     let mut child_result = script_command(&temp_path, child_umask)
@@ -366,6 +362,22 @@ mod tests {
             template_variables(&script).unwrap(),
             HashSet::from(["a".to_owned(), "b.c".to_owned()])
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn temporary_script_is_private() {
+        let mut session = execute_script_with_umask(
+            r#"case "$(LC_ALL=C ls -ld "$0")" in -rwx------*) exit 0;; *) exit 1;; esac"#
+                .to_owned(),
+            "/bin/sh".to_owned(),
+            Some(Umask::from_bits(0)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(session.wait_for_exit().await, Some(0));
     }
 
     /// The script runs under the umask it's given, not this process's (#2726).

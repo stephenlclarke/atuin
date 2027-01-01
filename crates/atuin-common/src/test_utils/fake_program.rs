@@ -26,7 +26,7 @@ impl FakeProgram {
         let args = program.dir.path().join("args");
         let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >'{}'\n{script}\n", args.display());
         std::fs::write(program.path(), script).unwrap();
-        std::fs::set_permissions(program.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(program.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         program
     }
 
