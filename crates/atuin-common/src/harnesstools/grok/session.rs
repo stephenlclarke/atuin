@@ -528,6 +528,28 @@ fn file_signature(path: &Path) -> FileSignature {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+fn record_reply(
+    times: &mut UpdateTimes,
+    current_prompt: Option<u64>,
+    current_turn: Option<usize>,
+    ts: Timestamp,
+) {
+    if let Some(idx) = current_prompt {
+        times.replies.insert(idx, ts);
+    }
+    if let Some(turn_idx) = current_turn {
+        if times.turn_replies.len() <= turn_idx {
+            times.turn_replies.resize(turn_idx + 1, ts);
+        } else {
+            times.turn_replies[turn_idx] = ts;
+        }
+    } else if times.turn_replies.is_empty() {
+        times.turn_replies.push(ts);
+    } else if let Some(last) = times.turn_replies.last_mut() {
+        *last = ts;
+    }
+}
+
 /// Read `updates.jsonl` beside `transcript_path` for per-message timestamps.
 pub(crate) fn read_update_times_beside(transcript_path: &Path) -> UpdateTimes {
     let updates_path = transcript_path.with_file_name(UPDATES_FILE);
@@ -585,26 +607,12 @@ pub(crate) fn read_update_times_beside(transcript_path: &Path) -> UpdateTimes {
             "turn_completed" if update["usage"].is_object() => {
                 if let Some(idx) = current_prompt {
                     times.usage.insert(idx, usage_of(&update["usage"]));
-                }
-                if let Some(idx) = current_prompt {
+
                     times.replies.insert(idx, ts);
                 }
             }
             "agent_message_chunk" | "turn_completed" => {
-                if let Some(idx) = current_prompt {
-                    times.replies.insert(idx, ts);
-                }
-                if let Some(turn_idx) = current_turn {
-                    if times.turn_replies.len() <= turn_idx {
-                        times.turn_replies.resize(turn_idx + 1, ts);
-                    } else {
-                        times.turn_replies[turn_idx] = ts;
-                    }
-                } else if times.turn_replies.is_empty() {
-                    times.turn_replies.push(ts);
-                } else if let Some(last) = times.turn_replies.last_mut() {
-                    *last = ts;
-                }
+                record_reply(&mut times, current_prompt, current_turn, ts);
             }
             _ => {}
         }

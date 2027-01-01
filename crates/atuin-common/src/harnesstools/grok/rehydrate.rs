@@ -262,10 +262,10 @@ pub(crate) fn render_messages(
         }
 
         let pieces = render_row_pieces(session_id, row, &patches, &mut next_prompt_index);
-        if pieces.is_empty() {
-            if let Some(ancestor) = &last_written {
-                merged_into.entry(row.source_id.clone()).or_insert_with(|| ancestor.clone());
-            }
+        if pieces.is_empty()
+            && let Some(ancestor) = &last_written
+        {
+            merged_into.entry(row.source_id.clone()).or_insert_with(|| ancestor.clone());
             continue;
         }
 
@@ -313,6 +313,164 @@ fn update_envelope(session_id: &str, at: Timestamp, update: Value) -> Value {
     });
     envelope["params"]["update"] = update;
     envelope
+}
+
+fn assistant_pieces(session_id: &str, row: &RehydrateMessage) -> Vec<Piece> {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut calls: Vec<&ToolUse> = Vec::new();
+    for item in &row.content {
+        match item {
+            Content::Text(t) if !t.is_empty() => text_parts.push(t.clone()),
+            Content::Summary(s) if !s.is_empty() => text_parts.push(s.clone()),
+            Content::Error(e) if !e.is_empty() => text_parts.push(format!("[error: {e}]")),
+            Content::ToolUse(call) if !call.input.is_null() => calls.push(call),
+            _ => {}
+        }
+    }
+    if text_parts.is_empty() && calls.is_empty() {
+        return Vec::new();
+    }
+    let content_str = text_parts.join("\n\n");
+    let mut chat_line = json!({
+        "type": "assistant",
+        "content": content_str,
+    });
+    let mut read_content = Vec::new();
+    let mut update_lines = Vec::new();
+    if !content_str.is_empty() {
+        read_content.push(Content::Text(content_str.clone()));
+        update_lines.push(update_envelope(
+            session_id,
+            row.timestamp,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": content_str},
+            }),
+        ));
+    }
+    if !calls.is_empty() {
+        let mut encoded_calls = Vec::with_capacity(calls.len());
+        for call in calls {
+            let args_str = match &call.input {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let parsed_input = serde_json::from_str::<Value>(&args_str)
+                .unwrap_or_else(|_| Value::String(args_str.clone()));
+            encoded_calls.push(json!({
+                "id": call.id.as_ref(),
+                "name": call.name,
+                "arguments": args_str,
+            }));
+            update_lines.push(update_envelope(
+                session_id,
+                row.timestamp,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call.id.as_ref(),
+                    "title": call.name,
+                    "rawInput": parsed_input,
+                }),
+            ));
+            read_content.push(Content::ToolUse(ToolUse {
+                id: ToolCallId::from(call.id.as_ref().to_owned()),
+                name: call.name.clone(),
+                input: parsed_input,
+            }));
+        }
+        chat_line["tool_calls"] = json!(encoded_calls);
+    }
+    if let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) {
+        chat_line["model_id"] = json!(model);
+    }
+    vec![Piece {
+        chat_line,
+        update_lines,
+        read_role: Role::Assistant,
+        read_content,
+    }]
+}
+
+fn tool_pieces(session_id: &str, row: &RehydrateMessage, patches: &[&Patch]) -> Vec<Piece> {
+    let results: Vec<&ToolResult> = row
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            Content::ToolResult(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    let mut pieces = Vec::with_capacity(results.len());
+    for result in results {
+        let output_val = match &result.output {
+            Value::Null => json!(UNCAPTURED_OUTPUT),
+            other => other.clone(),
+        };
+        let text_preview = result
+            .output_text()
+            .map_or_else(|| UNCAPTURED_OUTPUT.to_owned(), std::borrow::Cow::into_owned);
+        let inferred_err = inferred_tool_error(&output_val);
+        let status = if result.error || inferred_err {
+            "failed"
+        } else {
+            "completed"
+        };
+        // The edits the call made, as Grok Build's own show in its scrollback: the
+        // diff of each, under the file it changed.
+        let files: Vec<&FilePatch> = patches
+            .iter()
+            .filter(|patch| patch.call == result.call)
+            .flat_map(|patch| &patch.files)
+            .collect();
+        let diffs: Vec<Value> = files
+            .iter()
+            .flat_map(|file| {
+                file.hunks.iter().map(|hunk| {
+                    let one = FilePatch {
+                        hunks: vec![hunk.clone()],
+                        ..(*file).clone()
+                    };
+                    json!({
+                        "type": "diff",
+                        "path": file.path,
+                        "oldText": one.side('-'),
+                        "newText": one.side('+'),
+                        "_meta": {"old_line": hunk.old_start, "new_line": hunk.new_start},
+                    })
+                })
+            })
+            .collect();
+        let mut update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": result.call.as_ref(),
+            "status": status,
+            "content": [{"type": "content", "content": {"type": "text", "text": text_preview}}],
+        });
+        if !diffs.is_empty() {
+            update["kind"] = json!("edit");
+            update["content"] = json!(diffs);
+            // Grok Build's diffs leave out what a line kept: the patch itself is kept
+            // beside them, for a read of this session to give back.
+            update["_meta"] = json!({ATUIN_PATCH: files});
+            update["locations"] =
+                json!(files.iter().map(|file| json!({"path": file.path})).collect::<Vec<_>>());
+        }
+        pieces.push(Piece {
+            chat_line: json!({
+                "type": "tool_result",
+                "tool_call_id": result.call.as_ref(),
+                "content": output_val,
+            }),
+            update_lines: vec![update_envelope(session_id, row.timestamp, update)],
+            read_role: Role::Tool,
+            read_content: vec![Content::ToolResult(ToolResult {
+                call: result.call.clone(),
+                output: output_val,
+                error: inferred_err,
+            })],
+        });
+    }
+    pieces
 }
 
 fn render_row_pieces(
@@ -389,163 +547,8 @@ fn render_row_pieces(
                 read_content,
             }]
         }
-        Role::Assistant => {
-            let mut text_parts: Vec<String> = Vec::new();
-            let mut calls: Vec<&ToolUse> = Vec::new();
-            for item in &row.content {
-                match item {
-                    Content::Text(t) if !t.is_empty() => text_parts.push(t.clone()),
-                    Content::Summary(s) if !s.is_empty() => text_parts.push(s.clone()),
-                    Content::Error(e) if !e.is_empty() => text_parts.push(format!("[error: {e}]")),
-                    Content::ToolUse(call) if !call.input.is_null() => calls.push(call),
-                    _ => {}
-                }
-            }
-            if text_parts.is_empty() && calls.is_empty() {
-                return Vec::new();
-            }
-            let content_str = text_parts.join("\n\n");
-            let mut chat_line = json!({
-                "type": "assistant",
-                "content": content_str,
-            });
-            let mut read_content = Vec::new();
-            let mut update_lines = Vec::new();
-            if !content_str.is_empty() {
-                read_content.push(Content::Text(content_str.clone()));
-                update_lines.push(update_envelope(
-                    session_id,
-                    row.timestamp,
-                    json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": content_str},
-                    }),
-                ));
-            }
-            if !calls.is_empty() {
-                let mut encoded_calls = Vec::with_capacity(calls.len());
-                for call in calls {
-                    let args_str = match &call.input {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    let parsed_input = serde_json::from_str::<Value>(&args_str)
-                        .unwrap_or_else(|_| Value::String(args_str.clone()));
-                    encoded_calls.push(json!({
-                        "id": call.id.as_ref(),
-                        "name": call.name,
-                        "arguments": args_str,
-                    }));
-                    update_lines.push(update_envelope(
-                        session_id,
-                        row.timestamp,
-                        json!({
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": call.id.as_ref(),
-                            "title": call.name,
-                            "rawInput": parsed_input,
-                        }),
-                    ));
-                    read_content.push(Content::ToolUse(ToolUse {
-                        id: ToolCallId::from(call.id.as_ref().to_owned()),
-                        name: call.name.clone(),
-                        input: parsed_input,
-                    }));
-                }
-                chat_line["tool_calls"] = json!(encoded_calls);
-            }
-            if let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) {
-                chat_line["model_id"] = json!(model);
-            }
-            vec![Piece {
-                chat_line,
-                update_lines,
-                read_role: Role::Assistant,
-                read_content,
-            }]
-        }
-        Role::Tool => {
-            let results: Vec<&ToolResult> = row
-                .content
-                .iter()
-                .filter_map(|c| match c {
-                    Content::ToolResult(r) => Some(r),
-                    _ => None,
-                })
-                .collect();
-            let mut pieces = Vec::with_capacity(results.len());
-            for result in results {
-                let output_val = match &result.output {
-                    Value::Null => json!(UNCAPTURED_OUTPUT),
-                    other => other.clone(),
-                };
-                let text_preview = result
-                    .output_text()
-                    .map_or_else(|| UNCAPTURED_OUTPUT.to_owned(), std::borrow::Cow::into_owned);
-                let inferred_err = inferred_tool_error(&output_val);
-                let status = if result.error || inferred_err {
-                    "failed"
-                } else {
-                    "completed"
-                };
-                // The edits the call made, as Grok Build's own show in its scrollback: the
-                // diff of each, under the file it changed.
-                let files: Vec<&FilePatch> = patches
-                    .iter()
-                    .filter(|patch| patch.call == result.call)
-                    .flat_map(|patch| &patch.files)
-                    .collect();
-                let diffs: Vec<Value> = files
-                    .iter()
-                    .flat_map(|file| {
-                        file.hunks.iter().map(|hunk| {
-                            let one = FilePatch {
-                                hunks: vec![hunk.clone()],
-                                ..(*file).clone()
-                            };
-                            json!({
-                                "type": "diff",
-                                "path": file.path,
-                                "oldText": one.side('-'),
-                                "newText": one.side('+'),
-                                "_meta": {"old_line": hunk.old_start, "new_line": hunk.new_start},
-                            })
-                        })
-                    })
-                    .collect();
-                let mut update = json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": result.call.as_ref(),
-                    "status": status,
-                    "content": [{"type": "content", "content": {"type": "text", "text": text_preview}}],
-                });
-                if !diffs.is_empty() {
-                    update["kind"] = json!("edit");
-                    update["content"] = json!(diffs);
-                    // Grok Build's diffs leave out what a line kept: the patch itself is kept
-                    // beside them, for a read of this session to give back.
-                    update["_meta"] = json!({ATUIN_PATCH: files});
-                    update["locations"] = json!(
-                        files.iter().map(|file| json!({"path": file.path})).collect::<Vec<_>>()
-                    );
-                }
-                pieces.push(Piece {
-                    chat_line: json!({
-                        "type": "tool_result",
-                        "tool_call_id": result.call.as_ref(),
-                        "content": output_val,
-                    }),
-                    update_lines: vec![update_envelope(session_id, row.timestamp, update)],
-                    read_role: Role::Tool,
-                    read_content: vec![Content::ToolResult(ToolResult {
-                        call: result.call.clone(),
-                        output: output_val,
-                        error: inferred_err,
-                    })],
-                });
-            }
-            pieces
-        }
+        Role::Assistant => assistant_pieces(session_id, row),
+        Role::Tool => tool_pieces(session_id, row, patches),
     }
 }
 

@@ -313,6 +313,14 @@ impl Canonical {
         })
     }
 
+    fn kiro_glob(g: &str) -> String {
+        if g.contains('/') {
+            g.to_owned()
+        } else {
+            format!("**/{g}")
+        }
+    }
+
     /// This call as `target`'s own tool, when it has one that does the same: its name and input.
     fn render(&self, target: AnyHarness, cwd: &Path) -> Option<(&'static str, Value)> {
         use AnyHarness::{
@@ -537,13 +545,7 @@ impl Canonical {
                 put("query", Some(json!(pattern)));
                 // Kiro's `includePattern` needs `**` to reach into directories; a glob with no `/`
                 // names files in any of them, as Claude Code's does.
-                let glob = glob.as_ref().map(|g| {
-                    if g.contains('/') {
-                        g.clone()
-                    } else {
-                        format!("**/{g}")
-                    }
-                });
+                let glob = glob.as_deref().map(Self::kiro_glob);
                 put("includePattern", glob.map(|g| json!(g)));
                 // Kiro ignores case unless told otherwise.
                 put("caseSensitive", (!insensitive).then_some(json!(true)));

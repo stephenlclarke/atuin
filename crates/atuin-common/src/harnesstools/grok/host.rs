@@ -872,6 +872,39 @@ fn edit_patch(call: &ToolCallId, json: &Value) -> Option<Patch> {
 }
 
 impl HostMessage {
+    fn collect_text(
+        part: &Value,
+        role: &str,
+        timing: &Timing,
+        request: &str,
+        content: &mut Vec<Content>,
+        rest: &mut Vec<Content>,
+        times: &mut Vec<i64>,
+    ) -> bool {
+        let mut is_prompt = false;
+        let text = part["text"].as_str().unwrap_or_default();
+        if role == "user"
+            && let Some(query) = user_query(text)
+        {
+            is_prompt = true;
+            content.push(Content::Text(query.to_owned()));
+        } else if role == "user"
+            && let Some(summary) = text.strip_prefix(COMPACTION_SUMMARY)
+        {
+            rest.push(Content::Summary(summary.trim().to_owned()));
+        } else {
+            if role == "assistant"
+                && let Some(at) = timing.text(request, text)
+            {
+                times.push(at);
+            }
+            if !text.is_empty() {
+                rest.push(Content::Text(text.to_owned()));
+            }
+        }
+        is_prompt
+    }
+
     /// The message JSON `json` says, timed and with its thinking from `timing`, in the turn of
     /// request `request`.
     fn from_json(json: &Value, timing: &Timing, request: &str) -> Self {
@@ -909,26 +942,15 @@ impl HostMessage {
             }
             match part["type"].as_str() {
                 Some("text") => {
-                    let text = part["text"].as_str().unwrap_or_default();
-                    if role == "user"
-                        && let Some(query) = user_query(text)
-                    {
-                        is_prompt = true;
-                        content.push(Content::Text(query.to_owned()));
-                    } else if role == "user"
-                        && let Some(summary) = text.strip_prefix(COMPACTION_SUMMARY)
-                    {
-                        rest.push(Content::Summary(summary.trim().to_owned()));
-                    } else {
-                        if role == "assistant"
-                            && let Some(at) = timing.text(request, text)
-                        {
-                            times.push(at);
-                        }
-                        if !text.is_empty() {
-                            rest.push(Content::Text(text.to_owned()));
-                        }
-                    }
+                    is_prompt |= Self::collect_text(
+                        part,
+                        role,
+                        timing,
+                        request,
+                        &mut content,
+                        &mut rest,
+                        &mut times,
+                    );
                 }
                 Some("reasoning") => {
                     let text = part["text"].as_str().unwrap_or_default();

@@ -537,6 +537,23 @@ fn lock(home: &Path, id: &str) -> io::Result<Locks> {
     Ok(locks)
 }
 
+fn restore_catalog(
+    create: bool,
+    locks: &Locks,
+    projects: &Path,
+    updated: &str,
+    original: Option<&str>,
+) -> io::Result<()> {
+    if create && locks.check().is_ok() && file(projects)? == updated {
+        if let Some(old) = original {
+            atomic(projects, old.as_bytes(), true)?;
+        } else {
+            fs::remove_file(projects)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn write(
     home: &Path,
     session: &RehydrateSession,
@@ -637,13 +654,7 @@ pub(super) fn write(
             if new_bucket {
                 let _ = fs::remove_dir(&bucket);
             }
-            if create && locks.check().is_ok() && file(&projects)? == updated {
-                if let Some(old) = &original {
-                    atomic(&projects, old.as_bytes(), true)?;
-                } else {
-                    fs::remove_file(&projects)?;
-                }
-            }
+            restore_catalog(create, &locks, &projects, &updated, original.as_deref())?;
             return Err(err);
         }
         Ok(Rehydrated::at(main.joined(TRANSCRIPT_FILE)))

@@ -145,6 +145,19 @@ fn kind_of(row: &RehydrateMessage) -> Option<Kind> {
     }
 }
 
+fn append_row(draft: &mut Draft, row: &RehydrateMessage, unwritten: &mut Vec<String>) {
+    draft.completed = draft.completed.max(row.timestamp.as_millisecond());
+    if draft.model.is_none() {
+        draft.model.clone_from(&row.model);
+    }
+    if draft.provider.is_none() {
+        draft.provider.clone_from(&row.provider);
+    }
+    draft.sources.push(row.source_id.clone());
+    draft.sources.append(unwritten);
+    add(draft, row);
+}
+
 /// The JSON `opencode session export` writes for `session`, which `opencode session import`
 /// reads back.
 pub fn export(session: &RehydrateSession) -> Value {
@@ -186,16 +199,7 @@ pub fn export(session: &RehydrateSession) -> Value {
             drafts.push(Draft::new(kind, row));
         }
         let draft = drafts.last_mut().expect("a draft was just ensured");
-        draft.completed = draft.completed.max(row.timestamp.as_millisecond());
-        if draft.model.is_none() {
-            draft.model.clone_from(&row.model);
-        }
-        if draft.provider.is_none() {
-            draft.provider.clone_from(&row.provider);
-        }
-        draft.sources.push(row.source_id.clone());
-        draft.sources.append(&mut unwritten);
-        add(draft, row);
+        append_row(draft, row, &mut unwritten);
         for content in &row.content {
             if let Content::ToolUse(call) = content {
                 calls.insert(call.id.to_string(), drafts.len() - 1);

@@ -478,6 +478,32 @@ pub(crate) fn export(session: &RehydrateSession) -> Value {
     export_minting(session).0
 }
 
+fn add_row(draft: &mut Draft, row: &RehydrateMessage, named: Option<String>) {
+    if draft.id.is_none() {
+        draft.id = named;
+    }
+    draft.completed = draft.completed.max(row.timestamp.as_millisecond());
+    if draft.model.is_none() {
+        draft.model.clone_from(&row.model);
+    }
+    if draft.provider.is_none() {
+        draft.provider.clone_from(&row.provider);
+    }
+    if draft.cwd.is_none() {
+        draft.cwd.clone_from(&row.cwd);
+    }
+    if is_failure(row) {
+        if let [Content::Error(why)] = row.content.as_slice() {
+            draft.error = Some(error_of(why, row.stop_reason.as_ref()));
+        }
+        return;
+    }
+    if let Some(part) = part_of(row, draft) {
+        let id = row.source_id.starts_with("prt").then(|| row.source_id.clone());
+        draft.parts.push((id, part));
+    }
+}
+
 /// [`export`], and the ids of its messages that were minted, not recovered from a row naming
 /// them: every one of a fork's, whose ids are all fresh.
 pub(crate) fn export_minting(session: &RehydrateSession) -> (Value, HashSet<String>) {
@@ -500,52 +526,16 @@ pub(crate) fn export_minting(session: &RehydrateSession) -> (Value, HashSet<Stri
         let same = drafts.last().is_some_and(|draft| {
             match (&named, &draft.id) {
                 (Some(named), Some(id)) => named == id,
-                // A named row starts its own message unless this one could be it.
-                (Some(_), None) => {
-                    if assistant {
-                        draft.holds(row)
-                    } else {
-                        !draft.assistant
-                    }
-                }
-                (None, _) => {
-                    if assistant {
-                        draft.holds(row)
-                    } else {
-                        // What the user said and what opencode injected into it sit in one
-                        // message until the model answers it.
-                        !draft.assistant
-                    }
-                }
+                // Without two IDs to compare, use the assistant turn or join consecutive user pieces.
+                (_, _) if assistant => draft.holds(row),
+                _ => !draft.assistant,
             }
         });
         if !same {
             drafts.push(Draft::new(assistant, row));
         }
         let draft = drafts.last_mut().expect("a draft was just ensured");
-        if draft.id.is_none() {
-            draft.id.clone_from(&named);
-        }
-        draft.completed = draft.completed.max(row.timestamp.as_millisecond());
-        if draft.model.is_none() {
-            draft.model.clone_from(&row.model);
-        }
-        if draft.provider.is_none() {
-            draft.provider.clone_from(&row.provider);
-        }
-        if draft.cwd.is_none() {
-            draft.cwd.clone_from(&row.cwd);
-        }
-        if is_failure(row) {
-            if let [Content::Error(why)] = row.content.as_slice() {
-                draft.error = Some(error_of(why, row.stop_reason.as_ref()));
-            }
-            continue;
-        }
-        if let Some(part) = part_of(row, draft) {
-            let id = row.source_id.starts_with("prt").then(|| row.source_id.clone());
-            draft.parts.push((id, part));
-        }
+        add_row(draft, row, named);
     }
 
     // An assistant message whose info lacked what its turn is keyed on was keyed on its id.

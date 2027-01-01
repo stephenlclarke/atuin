@@ -246,8 +246,48 @@ fn text_parts(parts: &Value) -> bool {
     })
 }
 
+const BAD: &str = "invalid or incomplete Kimi conversation";
+
+fn validate_event(
+    event: &Value,
+    step: &mut Option<Value>,
+    tools: &mut HashSet<Value>,
+) -> io::Result<()> {
+    match event["type"].as_str() {
+        Some("step.begin") if step.is_none() && event["uuid"].is_string() => {
+            *step = Some(event["uuid"].clone());
+        }
+        Some("step.end") => {
+            require(step.take().as_ref() == Some(&event["uuid"]) && tools.is_empty(), BAD)?;
+        }
+        Some("content.part") => require(
+            step.as_ref() == Some(&event["stepUuid"])
+                && event["uuid"].is_string()
+                && match event["part"]["type"].as_str() {
+                    Some("text") => event["part"]["text"].is_string(),
+                    Some("think") => event["part"]["think"].is_string(),
+                    _ => false,
+                },
+            BAD,
+        )?,
+        Some("tool.call") => require(
+            step.as_ref() == Some(&event["stepUuid"])
+                && event["toolCallId"].is_string()
+                && event["name"].is_string()
+                && event["args"].is_object()
+                && tools.insert(event["toolCallId"].clone()),
+            BAD,
+        )?,
+        Some("tool.result") => require(
+            tools.remove(&event["toolCallId"]) && event["result"]["output"].is_string(),
+            BAD,
+        )?,
+        _ => return Err(io::Error::other(BAD)),
+    }
+    Ok(())
+}
+
 fn conversation(records: impl Iterator<Item = Value>, cwd: &Value) -> io::Result<String> {
-    const BAD: &str = "invalid or incomplete Kimi conversation";
     let mut output = String::new();
     let mut bound = false;
     let mut pending = None;
@@ -319,38 +359,7 @@ fn conversation(records: impl Iterator<Item = Value>, cwd: &Value) -> io::Result
             "context.append_loop_event" => {
                 let event = &row["event"];
                 require(turn.is_some() && prompt.is_none(), BAD)?;
-                match event["type"].as_str() {
-                    Some("step.begin") if step.is_none() && event["uuid"].is_string() => {
-                        step = Some(event["uuid"].clone());
-                    }
-                    Some("step.end") => require(
-                        step.take().as_ref() == Some(&event["uuid"]) && tools.is_empty(),
-                        BAD,
-                    )?,
-                    Some("content.part") => require(
-                        step.as_ref() == Some(&event["stepUuid"])
-                            && event["uuid"].is_string()
-                            && match event["part"]["type"].as_str() {
-                                Some("text") => event["part"]["text"].is_string(),
-                                Some("think") => event["part"]["think"].is_string(),
-                                _ => false,
-                            },
-                        BAD,
-                    )?,
-                    Some("tool.call") => require(
-                        step.as_ref() == Some(&event["stepUuid"])
-                            && event["toolCallId"].is_string()
-                            && event["name"].is_string()
-                            && event["args"].is_object()
-                            && tools.insert(event["toolCallId"].clone()),
-                        BAD,
-                    )?,
-                    Some("tool.result") => require(
-                        tools.remove(&event["toolCallId"]) && event["result"]["output"].is_string(),
-                        BAD,
-                    )?,
-                    _ => return Err(io::Error::other(BAD)),
-                }
+                validate_event(event, &mut step, &mut tools)?;
             }
             "turn.ended" => require(
                 turn.take().as_ref() == Some(&row["turnId"])

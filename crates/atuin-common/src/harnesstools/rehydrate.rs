@@ -320,6 +320,26 @@ fn merge_run(run: &mut [RehydrateMessage], hosts: &mut HashMap<String, String>) 
     }
 }
 
+fn render_own_notes(row: &mut RehydrateMessage) -> Option<Vec<Part>> {
+    let content = std::mem::take(&mut row.content);
+    let all: Vec<Piece> =
+        pieces(content.into_iter().filter(|c| !is_reasoning(c)).collect()).collect();
+    if all.iter().all(|p| matches!(p, Piece::Part(_))) {
+        let parts: Vec<Part> = all
+            .into_iter()
+            .filter_map(|p| match p {
+                Piece::Part(part) => Some(part),
+                Piece::Kept(_) => None,
+            })
+            .collect();
+        row.content = vec![Content::Text(render(&parts))];
+        Some(parts)
+    } else {
+        row.content = assemble(all);
+        None
+    }
+}
+
 /// [`Flatten::Notes`].
 fn join_notes(
     rows: &mut [RehydrateMessage],
@@ -366,23 +386,7 @@ fn join_notes(
             }));
             rows[*h].content = vec![Content::Text(render(parts))];
         } else if own_ok(&rows[i]) {
-            let content = std::mem::take(&mut rows[i].content);
-            let all: Vec<Piece> =
-                pieces(content.into_iter().filter(|c| !is_reasoning(c)).collect()).collect();
-            if all.iter().all(|p| matches!(p, Piece::Part(_))) {
-                let parts: Vec<Part> = all
-                    .into_iter()
-                    .filter_map(|p| match p {
-                        Piece::Part(part) => Some(part),
-                        Piece::Kept(_) => None,
-                    })
-                    .collect();
-                rows[i].content = vec![Content::Text(render(&parts))];
-                host = Some((i, parts));
-            } else {
-                rows[i].content = assemble(all);
-                host = None;
-            }
+            host = render_own_notes(&mut rows[i]).map(|parts| (i, parts));
         } else {
             rows[i].content.retain(|c| !is_uncaptured(c));
             if !rows[i].content.iter().all(is_reasoning) {

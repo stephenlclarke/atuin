@@ -350,6 +350,26 @@ pub struct DiffFile {
     pub hunks: Vec<Hunk>,
 }
 
+fn file_change(git: bool, old: Option<String>, new: String) -> (Option<String>, Change) {
+    match (old, new.as_str()) {
+        // A deleted file: named by its `---` header, without git's `a/` prefix.
+        (Some(old), "/dev/null") => {
+            let path = if git {
+                old.strip_prefix("a/").unwrap_or(&old)
+            } else {
+                &old
+            };
+            (Some(path.to_owned()), Change::Delete)
+        }
+        (None, "/dev/null") => (None, Change::Delete),
+        (Some(old), new) if old == "/dev/null" => {
+            (Some(git_path(git, &old, new).to_owned()), Change::Add)
+        }
+        (Some(old), new) => (Some(git_path(git, &old, new).to_owned()), Change::Update),
+        (None, _) => (Some(new), Change::Update),
+    }
+}
+
 /// The files of a unified diff, each with its hunks. A line keeps a carriage return it ends with
 /// (a CRLF file's), which is part of the line, not of the diff.
 #[must_use]
@@ -404,23 +424,7 @@ pub fn parse_files(diff: &str) -> Vec<DiffFile> {
         if let Some(path) = line.strip_prefix("+++ ") {
             let new = header_path(path);
             let old = old_path.take();
-            let (path, change) = match (old, new.as_str()) {
-                // A deleted file: named by its `---` header, without git's `a/` prefix.
-                (Some(old), "/dev/null") => {
-                    let path = if git {
-                        old.strip_prefix("a/").unwrap_or(&old)
-                    } else {
-                        &old
-                    };
-                    (Some(path.to_owned()), Change::Delete)
-                }
-                (None, "/dev/null") => (None, Change::Delete),
-                (Some(old), new) if old == "/dev/null" => {
-                    (Some(git_path(git, &old, new).to_owned()), Change::Add)
-                }
-                (Some(old), new) => (Some(git_path(git, &old, new).to_owned()), Change::Update),
-                (None, _) => (Some(new), Change::Update),
-            };
+            let (path, change) = file_change(git, old, new);
             files.push(DiffFile {
                 path,
                 change,

@@ -633,6 +633,44 @@ impl Reader {
         }
     }
 
+    fn planner_row(
+        &mut self,
+        id: &str,
+        response: Option<pb::PlannerResponse>,
+    ) -> (Role, Vec<Content>, Option<StopReason>) {
+        let mut content = Vec::new();
+        self.pending.clear();
+        if let Some(resp) = response {
+            if !resp.thinking.trim().is_empty() {
+                content.push(Content::Reasoning(resp.thinking));
+            }
+            if !resp.response.trim().is_empty() {
+                content.push(Content::Text(resp.response));
+            }
+            for (n, call) in resp.tool_calls.into_iter().enumerate() {
+                let call_id = ToolCallId::from(if call.id.is_empty() {
+                    format!("{id}:{n}")
+                } else {
+                    call.id
+                });
+                self.pending.push_back(call_id.clone());
+                let input = serde_json::from_str(&call.arguments_json)
+                    .unwrap_or(Value::String(call.arguments_json));
+                content.push(Content::ToolUse(ToolUse {
+                    id: call_id,
+                    name: call.name,
+                    input,
+                }));
+            }
+        }
+        let stop = Some(if self.pending.is_empty() {
+            StopReason::EndTurn
+        } else {
+            StopReason::ToolUse
+        });
+        (Role::Assistant, content, stop)
+    }
+
     /// Decode a protobuf `pb::Step` from a native fork's conversation database into a row.
     fn proto_row(
         &mut self,
@@ -660,39 +698,7 @@ impl Reader {
                     .unwrap_or_default();
                 (Role::User, vec![Content::Text(request(&text).to_owned())], None)
             }
-            pb::PLANNER_RESPONSE => {
-                let mut content = Vec::new();
-                self.pending.clear();
-                if let Some(resp) = proto.planner_response {
-                    if !resp.thinking.trim().is_empty() {
-                        content.push(Content::Reasoning(resp.thinking));
-                    }
-                    if !resp.response.trim().is_empty() {
-                        content.push(Content::Text(resp.response));
-                    }
-                    for (n, call) in resp.tool_calls.into_iter().enumerate() {
-                        let call_id = ToolCallId::from(if call.id.is_empty() {
-                            format!("{id}:{n}")
-                        } else {
-                            call.id
-                        });
-                        self.pending.push_back(call_id.clone());
-                        let input = serde_json::from_str(&call.arguments_json)
-                            .unwrap_or(Value::String(call.arguments_json));
-                        content.push(Content::ToolUse(ToolUse {
-                            id: call_id,
-                            name: call.name,
-                            input,
-                        }));
-                    }
-                }
-                let stop = Some(if self.pending.is_empty() {
-                    StopReason::EndTurn
-                } else {
-                    StopReason::ToolUse
-                });
-                (Role::Assistant, content, stop)
-            }
+            pb::PLANNER_RESPONSE => self.planner_row(id, proto.planner_response),
             pb::SYSTEM_MESSAGE => {
                 let text = proto.system_message.map(|s| s.message).unwrap_or_default();
                 if let Some((task_id, body)) = task_completion(&text)

@@ -734,6 +734,70 @@ const COMPACTED: &str = "[the conversation before this was compacted, and its su
 const TOO_LONG: &str = "[the conversation before this is too long to carry over: only its last \
                         summary, if it had one, and its prompts are]";
 
+fn tool_results(
+    messages: &[RehydrateMessage],
+) -> (HashMap<&ToolCallId, &ToolResult>, HashSet<&ToolCallId>) {
+    let mut results: HashMap<&ToolCallId, &ToolResult> = HashMap::new();
+    let mut in_reply: HashSet<&ToolCallId> = HashSet::new();
+    for m in messages {
+        for content in &m.content {
+            if let Content::ToolResult(result) = content {
+                results.entry(&result.call).or_insert(result);
+                if m.role == Role::Assistant {
+                    in_reply.insert(&result.call);
+                }
+            }
+        }
+    }
+    (results, in_reply)
+}
+
+fn message_items<'m>(
+    m: &'m RehydrateMessage,
+    results: &HashMap<&ToolCallId, &'m ToolResult>,
+    allow_calls: bool,
+    hosted: impl Fn(&ToolUse) -> bool,
+    carried: &mut HashSet<&'m ToolCallId>,
+    flattened: &mut Flattened,
+) -> (Vec<Part>, Vec<Item<'m>>) {
+    let mut user = Vec::new();
+    let mut assistant = Vec::new();
+    // A continuation's own marker: the new one names this session instead.
+    let marker = usize::from(m.role == Role::User && opens_with_marker(&m.content));
+    for content in &m.content[marker..] {
+        match content {
+            Content::Summary(summary) => {
+                user.extend(summary_text(m, summary).map(Part::Text));
+            }
+            Content::Text(text) if !text.trim().is_empty() => match m.role {
+                Role::User => user.push(Part::Text(text.clone())),
+                Role::Assistant => assistant.push(Item::Part(Part::Text(text.clone()))),
+                // Context the source harness injected, for its own tools and its own model.
+                _ => {}
+            },
+            Content::ToolUse(call) if m.role == Role::Assistant => {
+                match results.get(&call.id).filter(|_| allow_calls && !hosted(call)) {
+                    Some(result) if !call.input.is_null() => {
+                        carried.insert(&call.id);
+                        assistant.push(Item::Call(call, result));
+                    }
+                    _ => {
+                        flattened.tool_calls += 1;
+                        let note = tool_note(&call.name, &call.input);
+                        assistant.push(Item::Part(Part::Note(note)));
+                    }
+                }
+            }
+            Content::Error(why) if m.role == Role::Assistant && !why.trim().is_empty() => {
+                let note = format!("[error: {}]", clip(why, NOTE_ERROR));
+                assistant.push(Item::Part(Part::Note(note)));
+            }
+            _ => {}
+        }
+    }
+    (user, assistant)
+}
+
 /// The conversation of `messages` as alternating turns, user first and assistant last, and
 /// what was left out of it: as [`cut`] says. A conversation cut short opens with a note saying
 /// why, the last summary before the cut unless a later one stands for it, and the prompts before
@@ -770,18 +834,7 @@ fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
     // A call is carried over with its result. One of a tool the model's provider ran itself,
     // answered in the assistant's own row (opencode keeps every result there), is only for that
     // provider to read: its results are opaque, encrypted.
-    let mut results: HashMap<&ToolCallId, &ToolResult> = HashMap::new();
-    let mut in_reply: HashSet<&ToolCallId> = HashSet::new();
-    for m in messages {
-        for content in &m.content {
-            if let Content::ToolResult(result) = content {
-                results.entry(&result.call).or_insert(result);
-                if m.role == Role::Assistant {
-                    in_reply.insert(&result.call);
-                }
-            }
-        }
-    }
+    let (results, in_reply) = tool_results(messages);
     let hosted = |call: &ToolUse| {
         in_reply.contains(&call.id) && PROVIDER_TOOLS.contains(&call.name.as_str())
     };
@@ -797,41 +850,8 @@ fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
     let mut answered = false;
     let mut call_of: Option<&str> = None;
     for (at, m) in messages.iter().enumerate() {
-        let mut user = Vec::new();
-        let mut assistant = Vec::new();
-        // A continuation's own marker: the new one names this session instead.
-        let marker = usize::from(m.role == Role::User && opens_with_marker(&m.content));
-        for content in &m.content[marker..] {
-            match content {
-                Content::Summary(summary) => {
-                    user.extend(summary_text(m, summary).map(Part::Text));
-                }
-                Content::Text(text) if !text.trim().is_empty() => match m.role {
-                    Role::User => user.push(Part::Text(text.clone())),
-                    Role::Assistant => assistant.push(Item::Part(Part::Text(text.clone()))),
-                    // Context the source harness injected, for its own tools and its own model.
-                    _ => {}
-                },
-                Content::ToolUse(call) if m.role == Role::Assistant => {
-                    match results.get(&call.id).filter(|_| from + at >= calls && !hosted(call)) {
-                        Some(result) if !call.input.is_null() => {
-                            carried.insert(&call.id);
-                            assistant.push(Item::Call(call, result));
-                        }
-                        _ => {
-                            flattened.tool_calls += 1;
-                            let note = tool_note(&call.name, &call.input);
-                            assistant.push(Item::Part(Part::Note(note)));
-                        }
-                    }
-                }
-                Content::Error(why) if m.role == Role::Assistant && !why.trim().is_empty() => {
-                    let note = format!("[error: {}]", clip(why, NOTE_ERROR));
-                    assistant.push(Item::Part(Part::Note(note)));
-                }
-                _ => {}
-            }
-        }
+        let (user, mut assistant) =
+            message_items(m, &results, from + at >= calls, hosted, &mut carried, &mut flattened);
         if m.role != Role::Assistant
             && m.content.iter().any(|c| matches!(c, Content::ToolResult(_)))
         {
