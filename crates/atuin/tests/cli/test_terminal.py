@@ -115,3 +115,56 @@ class Terminal(Sandbox):
         self.finish(b"\x03")
         self.assertEqual(self.cli("config", "get", "threads.enabled", "--resolved").strip(), "true")
         self.assertEqual(self.cli("config", "get", "daemon.autostart", "--resolved").strip(), "false")
+
+    def sign_in(self):
+        from test_sync import start_server
+        server = start_server(self)
+        (self.root / "config.toml").write_text(
+            f'sync_address="{server.url}"\nsync_protocol="hub"\nauto_sync=false\n'
+            f'[__debug__]\nhub_address="{server.url}"\n'
+        )
+        source = Sandbox()
+        source.setUp()
+        self.addCleanup(source.doCleanups)
+        (source.root / "config.toml").write_text((self.root / "config.toml").read_text())
+        source.record("echo remote-record")
+        key = source.cli("key").strip()
+        source.env.update(ATUIN_ENCRYPTION_KEY=key, ATUIN_API_TOKEN=server.token)
+        source.cli("login")
+        source.cli("sync")
+        self.assertTrue(server.series)
+        self.record("echo local-record")
+        original = self.cli("key").strip()
+        self.start("setup", "--no-daemon", "--no-threads", "--no-output-capture", "--shells",
+                   "bash", "--sync", "cloud", "--no-mods", "--no-mcp", "--no-agent-history")
+        self.expect("What should Atuin capture?")
+        os.write(self.master, b"j" * 20 + b"\r")
+        self.expect("Self-hosted Atuin")
+        os.write(self.master, b"j" * 20 + b"\r")
+        self.expect(server.code[:8])
+        self.cursor_queries = 0
+        self.expect("already has synced data")
+        return key, original
+
+    def test_interactive_sign_in(self):
+        key, _ = self.sign_in()
+        os.write(self.master, b"incomplete\r")
+        self.expect("Paste the words")
+        os.write(self.master, key.encode() + b"\r")
+        self.expect("atuin is ready")
+        self.finish(b"")
+        self.assertIn("Sync mode: full", self.cli("status"))
+        self.assertEqual(self.cursor_queries, 0)
+        self.assertEqual(self.cli("key").strip(), key)
+        self.cli("sync")
+        history = self.cli("history", "list")
+        for marker in ("local-record", "remote-record"):
+            self.assertEqual(history.count(marker), 1)
+
+    def test_cancel_at_key_prompt_signs_out(self):
+        _, original = self.sign_in()
+        self.finish(b"\x1b")
+        self.assertEqual(self.cursor_queries, 0)
+        self.assertIn("not logged in", self.cli("status", fails=True))
+        self.assertEqual(self.cli("key").strip(), original)
+        self.assertIn("local-record", self.cli("history", "list"))

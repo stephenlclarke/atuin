@@ -45,6 +45,13 @@ class Records(BaseHTTPRequestHandler):
             self.reply({}, 404)
 
     def do_POST(self):
+        url = urlsplit(self.path)
+        if url.path == "/auth/cli/code":
+            self.reply({"code": self.server.code})
+            return
+        if url.path == "/auth/cli/verify" and parse_qs(url.query).get("code") == [self.server.code]:
+            self.reply({"token": self.server.token, "user_id": "example"})
+            return
         if self.path != "/api/v0/record" or self.headers.get("Authorization") != f"Bearer {self.server.token}":
             self.reply({}, 403)
             return
@@ -58,20 +65,26 @@ class Records(BaseHTTPRequestHandler):
         self.reply({})
 
 
+def start_server(test):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Records)
+    test.addCleanup(server.server_close)
+    server.series = {}
+    server.capabilities = {}
+    server.token = "atapi_" + uuid.uuid4().hex
+    server.code = uuid.uuid4().hex
+    worker = Thread(target=server.serve_forever, args=(0.05,))
+    worker.start()
+    test.addCleanup(worker.join)
+    test.addCleanup(server.shutdown)
+    server.url = f"http://127.0.0.1:{server.server_port}"
+    return server
+
+
 class Sync(Sandbox):
     def setUp(self):
         super().setUp()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Records)
-        self.addCleanup(server.server_close)
-        server.series = {}
-        server.capabilities = {}
-        server.token = "atapi_" + uuid.uuid4().hex
-        self.server = server
-        worker = Thread(target=server.serve_forever, args=(0.05,))
-        worker.start()
-        self.addCleanup(worker.join)
-        self.addCleanup(server.shutdown)
-        self.url = f"http://127.0.0.1:{server.server_port}"
+        self.server = start_server(self)
+        self.url = self.server.url
         self.configure(self)
 
     def configure(self, client):
