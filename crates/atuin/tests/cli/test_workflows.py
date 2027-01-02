@@ -80,7 +80,9 @@ class Sandbox(unittest.TestCase):
         self.fail("The test daemon did not start")
 
     def shutdown(self, proc):
-        if proc.poll() is None and self.socket.exists():
+        # Database conversion can replace the child. Stop the daemon that owns
+        # this private socket even when the original process has already exited.
+        if self.socket.exists():
             self.cli("daemon", "stop")
             self.assertEqual(proc.wait(timeout=15), 0)
 
