@@ -84,7 +84,7 @@ class Sandbox(unittest.TestCase):
             self.cli("daemon", "stop")
             self.assertEqual(proc.wait(timeout=15), 0)
 
-    def push(self):
+    def push(self, session="test-replay"):
         messages = [
             dict(v=1, id="m1", cwd=str(self.home), role="user", time="2026-10-16T10:00:04Z",
                  content=[dict(type="text", text="Check the jasper folders")]),
@@ -94,7 +94,34 @@ class Sandbox(unittest.TestCase):
                           dict(type="tool_use", id="t1", name="Bash", input=dict(cmd="ls"))]),
         ]
         data = "".join(json.dumps(row) + "\n" for row in messages)
-        return self.cli("threads", "push", "--session", "test-replay", "--harness", "pi", stdin=data)
+        return self.cli("threads", "push", "--session", session, "--harness", "pi", stdin=data)
+
+    def rpc(self, method, **params):
+        self.seq += 1
+        message = dict(jsonrpc="2.0", method=method, params=params)
+        if not method.startswith("notifications/"):
+            message["id"] = self.seq
+        print(json.dumps(message), file=self.mcp.stdin, flush=True)
+        if "id" not in message:
+            return None
+        self.assertTrue(select.select([self.mcp.stdout], [], [], 20)[0], method)
+        response = json.loads(self.mcp.stdout.readline())
+        self.assertEqual(response["id"], self.seq)
+        self.assertNotIn("error", response)
+        return response["result"]
+
+    def start_mcp(self):
+        self.seq = 0
+        self.mcp = self.service("mcp")
+        hello = self.rpc("initialize", protocolVersion="2025-06-18", capabilities={},
+                         clientInfo=dict(name="test", version="1"))
+        self.assertEqual(hello["serverInfo"]["name"], "atuin")
+        self.rpc("notifications/initialized")
+        return {tool["name"] for tool in self.rpc("tools/list")["tools"]}
+
+    def stop_mcp(self):
+        self.mcp.stdin.close()
+        self.assertEqual(self.mcp.wait(timeout=15), 0)
 
 
 class Workflows(Sandbox):
@@ -222,31 +249,11 @@ class Workflows(Sandbox):
             self.cli("interrupt", switch)
             self.assertIn(f"(daemon): {switch}", self.cli("interrupt", "status"))
 
-    def rpc(self, method, **params):
-        self.seq += 1
-        message = dict(jsonrpc="2.0", method=method, params=params)
-        if not method.startswith("notifications/"):
-            message["id"] = self.seq
-        print(json.dumps(message), file=self.mcp.stdin, flush=True)
-        if "id" not in message:
-            return None
-        self.assertTrue(select.select([self.mcp.stdout], [], [], 20)[0], method)
-        response = json.loads(self.mcp.stdout.readline())
-        self.assertEqual(response["id"], self.seq)
-        self.assertNotIn("error", response)
-        return response["result"]
-
     def test_mcp_local_tools(self):
         self.record("echo jasper-shell")
         self.start_daemon()
         self.push()
-        self.seq = 0
-        self.mcp = self.service("mcp")
-        hello = self.rpc("initialize", protocolVersion="2025-06-18", capabilities={},
-                         clientInfo=dict(name="test", version="1"))
-        self.assertEqual(hello["serverInfo"]["name"], "atuin")
-        self.rpc("notifications/initialized")
-        tools = {tool["name"] for tool in self.rpc("tools/list")["tools"]}
+        tools = self.start_mcp()
         for tool, args, expected in [
             ("threads_search", {"terms": ["jasper"]}, "jasper"),
             ("threads_list", {"harness": "pi"}, "jasper"),
@@ -260,8 +267,7 @@ class Workflows(Sandbox):
                 self.assertIn(name, tools)
                 result = self.rpc("tools/call", name=name, arguments=args)
                 self.assertIn(expected, result["content"][0]["text"])
-        self.mcp.stdin.close()
-        self.assertEqual(self.mcp.wait(timeout=15), 0)
+        self.stop_mcp()
 
 
 if __name__ == "__main__":
