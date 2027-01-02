@@ -181,3 +181,42 @@ class Terminal(Sandbox):
         self.start("pty-proxy", "--shell", "/bin/bash", "--shell", str(script))
         self.expect("captured-command")
         self.finish(b"\r", restored=b"saved-row")
+
+    def test_capture_survives_immediate_shell_exit(self):
+        (self.root / "config.toml").write_text(
+            "inline_height=10\n[daemon]\nenabled=true\nautostart=false\n"
+            "[pty_proxy]\nenabled=true\n[output]\nenabled=true\n"
+        )
+        self.env["TMPDIR"] = str(self.home)
+        self.launch()
+        command = self.record("echo captured-command")
+        self.env["ROW_ID"] = command
+        script = self.home / "shell.sh"
+        script.write_text(r"""
+set -e
+printf '\033]18188735;C;%s\a' "$ROW_ID"
+printf 'before\njasper crystal\nafter\n'
+printf '\033]18188735;D;%s\a' "$ROW_ID"
+""")
+        self.start("pty-proxy", "--shell", "/bin/bash", "--shell", str(script))
+        self.finish(b"")
+        search = ("output", "search", "jasper")
+        rows = json.loads(self.cli(*search, "--style", "json"))
+        self.assertEqual([row["id"] for row in rows], [command])
+        self.assertEqual(rows[0]["output"], "before\njasper crystal\nafter")
+        match = self.cli(*search, "--style", "ndjson", "--context", "0")
+        self.assertEqual(json.loads(match)["output"], "jasper crystal")
+        for style in ("plain", "pretty"):
+            result = self.cli(*search, "--style", style)
+            self.assertIn("captured-command", result)
+            self.assertIn("crystal", result)
+        self.assertIn("atuin_output", self.start_mcp())
+        hits = self.rpc("tools/call", name="atuin_output_search",
+                        arguments={"terms": ["jasper"], "context": 0})
+        self.assertIn("crystal", hits["content"][0]["text"])
+        last = self.rpc("tools/call", name="atuin_output",
+                        arguments={"history_id": command, "ranges": [[-1, -1]]})
+        text = last["content"][0]["text"]
+        self.assertIn("after", text)
+        self.assertNotIn("crystal", text)
+        self.stop_mcp()
