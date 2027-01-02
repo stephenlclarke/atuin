@@ -1,5 +1,6 @@
 """Run the instrumented CLI, daemon and MCP server together in private homes."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -98,32 +99,37 @@ class Sandbox(unittest.TestCase):
         data = "".join(json.dumps(row) + "\n" for row in messages)
         return self.cli("threads", "push", "--session", session, "--harness", "pi", stdin=data)
 
-    def rpc(self, method, **params):
-        self.seq += 1
+
+@contextmanager
+def mcp_session(case):
+    proc = case.service("mcp")
+    seq = 0
+
+    def rpc(method, **params):
+        nonlocal seq
+        seq += 1
         message = dict(jsonrpc="2.0", method=method, params=params)
         if not method.startswith("notifications/"):
-            message["id"] = self.seq
-        print(json.dumps(message), file=self.mcp.stdin, flush=True)
+            message["id"] = seq
+        print(json.dumps(message), file=proc.stdin, flush=True)
         if "id" not in message:
             return None
-        self.assertTrue(select.select([self.mcp.stdout], [], [], 20)[0], method)
-        response = json.loads(self.mcp.stdout.readline())
-        self.assertEqual(response["id"], self.seq)
-        self.assertNotIn("error", response)
+        case.assertTrue(select.select([proc.stdout], [], [], 20)[0], method)
+        response = json.loads(proc.stdout.readline())
+        case.assertEqual(response["id"], seq)
+        case.assertNotIn("error", response)
         return response["result"]
 
-    def start_mcp(self):
-        self.seq = 0
-        self.mcp = self.service("mcp")
-        hello = self.rpc("initialize", protocolVersion="2025-06-18", capabilities={},
-                         clientInfo=dict(name="test", version="1"))
-        self.assertEqual(hello["serverInfo"]["name"], "atuin")
-        self.rpc("notifications/initialized")
-        return {tool["name"] for tool in self.rpc("tools/list")["tools"]}
-
-    def stop_mcp(self):
-        self.mcp.stdin.close()
-        self.assertEqual(self.mcp.wait(timeout=15), 0)
+    try:
+        hello = rpc("initialize", protocolVersion="2025-06-18", capabilities={},
+                    clientInfo=dict(name="test", version="1"))
+        case.assertEqual(hello["serverInfo"]["name"], "atuin")
+        rpc("notifications/initialized")
+        tools = {tool["name"] for tool in rpc("tools/list")["tools"]}
+        yield tools, rpc
+    finally:
+        proc.stdin.close()
+    case.assertEqual(proc.wait(timeout=15), 0)
 
 
 class Workflows(Sandbox):
@@ -255,21 +261,20 @@ class Workflows(Sandbox):
         self.record("echo jasper-shell")
         self.start_daemon()
         self.push()
-        tools = self.start_mcp()
-        for tool, args, expected in [
-            ("threads_search", {"terms": ["jasper"]}, "jasper"),
-            ("threads_list", {"harness": "pi"}, "jasper"),
-            ("threads_read", {"session_id": "test-replay"}, "results"),
-            ("history", {"query": "jasper"}, "jasper-shell"),
-            ("output_search", {"terms": ["jasper"]}, "disabled"),
-            ("output", {"history_id": "missing"}, "Invalid history ID"),
-        ]:
-            with self.subTest(tool=tool):
-                name = "atuin_" + tool
-                self.assertIn(name, tools)
-                result = self.rpc("tools/call", name=name, arguments=args)
-                self.assertIn(expected, result["content"][0]["text"])
-        self.stop_mcp()
+        with mcp_session(self) as (tools, rpc):
+            for tool, args, expected in [
+                ("threads_search", {"terms": ["jasper"]}, "jasper"),
+                ("threads_list", {"harness": "pi"}, "jasper"),
+                ("threads_read", {"session_id": "test-replay"}, "results"),
+                ("history", {"query": "jasper"}, "jasper-shell"),
+                ("output_search", {"terms": ["jasper"]}, "disabled"),
+                ("output", {"history_id": "missing"}, "Invalid history ID"),
+            ]:
+                with self.subTest(tool=tool):
+                    name = "atuin_" + tool
+                    self.assertIn(name, tools)
+                    result = rpc("tools/call", name=name, arguments=args)
+                    self.assertIn(expected, result["content"][0]["text"])
 
 
 if __name__ == "__main__":

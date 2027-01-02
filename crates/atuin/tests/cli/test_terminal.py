@@ -13,7 +13,7 @@ import termios
 import time
 import unittest
 
-from test_workflows import BINARY, Sandbox, stop
+from test_workflows import BINARY, Sandbox, mcp_session, stop
 
 
 @unittest.skipUnless(sys.platform == "linux", "uses util-linux setsid")
@@ -210,13 +210,13 @@ printf '\033]18188735;D;%s\a' "$ROW_ID"
             result = self.cli(*search, "--style", style)
             self.assertIn("captured-command", result)
             self.assertIn("crystal", result)
-        self.assertIn("atuin_output", self.start_mcp())
-        hits = self.rpc("tools/call", name="atuin_output_search",
-                        arguments={"terms": ["jasper"], "context": 0})
-        self.assertIn("crystal", hits["content"][0]["text"])
-        last = self.rpc("tools/call", name="atuin_output",
-                        arguments={"history_id": command, "ranges": [[-1, -1]]})
-        text = last["content"][0]["text"]
-        self.assertIn("after", text)
-        self.assertNotIn("crystal", text)
-        self.stop_mcp()
+        with mcp_session(self) as (tools, rpc):
+            self.assertIn("atuin_output", tools)
+            hits = rpc("tools/call", name="atuin_output_search",
+                       arguments={"terms": ["jasper"], "context": 0})
+            self.assertIn("crystal", hits["content"][0]["text"])
+            last = rpc("tools/call", name="atuin_output",
+                       arguments={"history_id": command, "ranges": [[-1, -1]]})
+            text = last["content"][0]["text"]
+            self.assertIn("after", text)
+            self.assertNotIn("crystal", text)
