@@ -131,6 +131,17 @@ class Shares(Sandbox):
             db.execute("INSERT INTO meta(key,value) VALUES ('hub_session',?)",
                        ("atapi_" + uuid.uuid4().hex,))
         self.launch()
+        # A listening daemon skips uploads until it knows who owns the session.
+        deadline = time.monotonic() + 15
+        with closing(sqlite3.connect(self.root / "data/meta.db")) as db:
+            while time.monotonic() < deadline:
+                row = db.execute("SELECT value FROM meta WHERE key='hub_user_id'").fetchone()
+                if row is not None:
+                    self.assertEqual(row, ("test-user",))
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("The daemon did not resolve the Hub user")
         self.assertIn("pushed 2", self.push())
         self.assertTrue(hub.uploaded.wait(30), "The Hub received fewer than two messages")
         self.assertEqual([m.thread.session_id for m in hub.messages], ["test-replay"] * 2)
