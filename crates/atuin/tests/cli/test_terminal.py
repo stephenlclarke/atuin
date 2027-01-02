@@ -168,3 +168,16 @@ class Terminal(Sandbox):
         self.assertIn("not logged in", self.cli("status", fails=True))
         self.assertEqual(self.cli("key").strip(), original)
         self.assertIn("local-record", self.cli("history", "list"))
+
+    def test_search_in_proxy_restores_screen(self):
+        (self.root / "config.toml").write_text("inline_height=10\n")
+        self.env.update(TMPDIR=str(self.home), ATUIN_EXE=str(BINARY))
+        self.record("echo captured-command")
+        script = self.home / "popup.sh"
+        script.write_text(
+            'set -e\nprintf "first\\nsecond\\nthird\\n\\033[8;1Hsaved-row\\033[4;1H"\n'
+            '"$ATUIN_EXE" search --interactive\n'
+        )
+        self.start("pty-proxy", "--shell", "/bin/bash", "--shell", str(script))
+        self.expect("captured-command")
+        self.finish(b"\r", restored=b"saved-row")

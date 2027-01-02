@@ -1668,22 +1668,16 @@ fn fetch_screen_state(socket_path: &std::path::Path) -> Option<SavedScreen> {
     let cursor_row = u16::from_be_bytes([data[4], data[5]]);
     let cursor_col = u16::from_be_bytes([data[6], data[7]]);
 
-    // Parse length-prefixed rows
+    // Restoration clears each line before writing it. Fall back to ordinary search if
+    // the proxy disconnected before sending every row, including blank ones.
     let mut rows_data = Vec::with_capacity(usize::conv(rows));
-    let mut offset = 8;
-    while offset + 4 <= data.len() {
-        let row_len = usize::conv(u32::from_be_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]));
-        offset += 4;
-        if offset + row_len > data.len() {
-            break;
-        }
-        rows_data.push(data[offset..offset + row_len].to_vec());
-        offset += row_len;
+    let mut remaining = &data[8..];
+    for _ in 0..rows {
+        let (length, payload) = remaining.split_first_chunk::<4>()?;
+        let row_len = usize::conv(u32::from_be_bytes(*length));
+        let (row, rest) = payload.split_at_checked(row_len)?;
+        rows_data.push(row.to_vec());
+        remaining = rest;
     }
 
     Some(SavedScreen {
@@ -2544,6 +2538,40 @@ mod tests {
     use crate::command::client::search::engines::{self, SearchState};
     use crate::command::client::search::history_list::ListState;
     use crate::command::client::search::keybindings::Action;
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::complete(19)]
+    #[case::short_header(7)]
+    #[case::short_length(10)]
+    #[case::short_row(14)]
+    #[case::missing_second_row(15)]
+    #[case::short_second_length(18)]
+    fn popup_requires_a_complete_snapshot(#[case] bytes: usize) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screen");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Two rows of 80 columns, cursor on the second row. A blank row still has a length.
+        let frame = b"\0\x02\0P\0\x01\0\0\0\0\0\x03abc\0\0\0\0";
+        let writer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            socket.write_all(&frame[..bytes]).unwrap();
+        });
+        let saved = super::fetch_screen_state(&path);
+        writer.join().unwrap();
+        if bytes == frame.len() {
+            let screen = saved.expect("complete snapshot");
+            assert_eq!((screen.rows, screen.cols), (2, 80));
+            assert_eq!((screen.cursor_row, screen.cursor_col), (1, 0));
+            assert_eq!(screen.rows_data, [b"abc".to_vec(), Vec::new()]);
+        } else {
+            assert!(saved.is_none(), "a partial snapshot would erase rows on restore");
+        }
+    }
 
     #[cfg(unix)]
     #[rstest]
