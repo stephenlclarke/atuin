@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 import tomllib
 import unittest
 
@@ -86,3 +87,31 @@ class Setup(Sandbox):
         config = tomllib.loads((self.root / "config.toml").read_text())
         for feature in ("daemon", "threads", "output"):
             self.assertFalse(config[feature]["enabled"], feature)
+
+    @unittest.skipUnless(sys.platform == "linux", "uses the Linux daemon manager")
+    def test_setup_counts_existing_commands_and_imports_only_once(self):
+        history = self.home / ".bash_history"
+        history.write_text("echo ori-one\necho ori-two\n")
+        self.env["HISTFILE"] = str(history)
+        (self.home / ".bashrc").write_text("# user\n")
+        args = ("--shells", "bash", "--agents", "pi")
+        setup = ("setup", "--daemon", "--threads", "--shell-history", "--sync", "off",
+                 "--no-output-capture", "--no-mcp", "--no-mods", "--no-agent-history", "--yes", *args)
+        self.addCleanup(self.cli, "setup", "--only", "--no-daemon", "--no-threads",
+                        "--no-shell-history", *args)
+        self.assertIn("Importing 2 commands", self.cli(*setup))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if "ori-two" in self.cli("history", "list"):
+                break
+            time.sleep(0.1)
+        self.push()
+        # A session alone doesn't mean the hook recorded this setup invocation.
+        again = self.cli(*setup)
+        self.assertIn("2 commands already in Atuin", again)
+        self.assertIn("Check the jasper folders", again)
+        self.env["ATUIN_HISTORY_ID"] = self.cli("history", "start", "--", "atuin setup").strip()
+        self.assertIn("2 commands already in Atuin", self.cli(*setup))
+        existing = self.cli("history", "list")
+        for marker in ("ori-one", "ori-two"):
+            self.assertEqual(existing.count(marker), 1)

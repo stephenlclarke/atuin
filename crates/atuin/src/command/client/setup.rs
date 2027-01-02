@@ -430,6 +430,19 @@ impl Connection {
 impl Found {
     async fn detect(settings: &Settings, db: &Sqlite) -> Self {
         let hooked = var_nonempty("ATUIN_SESSION").is_some();
+        // A session can outlive its hook. Discount the current command only when
+        // the hook actually recorded it in the history we are counting.
+        let total = db.history_count(false).await.unwrap_or(0);
+        let imported = if hooked
+            && let Some(id) =
+                atuin_common::env::var("ATUIN_HISTORY_ID").ok().and_then(|id| id.parse().ok())
+            && let Ok(Some(entry)) = db.load(id).await
+            && entry.deleted_at.is_none()
+        {
+            (total - 1).max(0)
+        } else {
+            total
+        };
         let dirs = RcDirs::here();
         let inits = shell_inits(&dirs).await;
         let keys_set_by_env = keys_set_by_env();
@@ -441,8 +454,7 @@ impl Found {
         let (upload_threads, hub) = (ThreadUploads::All, false);
         Self {
             history: shell_history().await,
-            // Less `atuin setup` itself, which a shell that runs Atuin has recorded already.
-            imported: (db.history_count(false).await.unwrap_or(0) - i64::from(hooked)).max(0),
+            imported,
             threads_here: threads_here(settings).await,
             agents: detect_agents().await,
             hooked,
