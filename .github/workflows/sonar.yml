@@ -33,7 +33,7 @@ jobs:
         run: |
           rustup component add llvm-tools-preview clippy
           sudo apt-get update
-          sudo apt-get install -y zsh fish xz-utils dbus-daemon xvfb xclip tmux mesa-vulkan-drivers libvulkan1 libssl-dev pkg-config
+          sudo apt-get install -y zsh fish sqlite3 xz-utils dbus-daemon xvfb xclip tmux mesa-vulkan-drivers libvulkan1 libssl-dev pkg-config
           sudo apt-get install -y --no-install-recommends \
             at-spi2-core dbus-x11 gedit xfwm4 xdotool fonts-dejavu-core
           # Group-writable completion paths make compinit prompt inside the PTY tests.
